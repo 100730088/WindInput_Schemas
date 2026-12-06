@@ -1,0 +1,8 @@
+# 构建产物
+/target/
+
+# 截图等验证产物
+/artifacts/
+
+# 本地交付 exe（发布到 GitHub Releases，不进仓库）
+/dist/
