@@ -40,13 +40,16 @@ const ALL_COM_KEY: &str = "#all:commented";
 
 #[derive(Clone)]
 struct Ui {
-    /// 路径栏里的文本。
-    path: Signal<String>,
-    /// 路径下拉候选：wind_input.exe 目录下 `userdata\schemas\*.toml` 的**文件名**。
-    /// 弹层行高固定、长路径会折行裁字，故列表只放短文件名；完整路径在 `schema_paths`。
+    /// 左栏：方案所在文件夹（可手输 / 下拉选自动探测目录 / 浏览按钮选）。
+    schema_dir: Signal<String>,
+    /// 左栏下拉候选的短标签（弹层行高固定，长路径会折行裁字）。
+    dir_opts: Signal<Vec<String>>,
+    /// 与 `dir_opts` 同序的真实文件夹路径，选中短标签后据此映射。
+    dir_paths: Signal<Vec<String>>,
+    /// 右栏：方案文件名（弹层行高固定，只放短文件名，不折行裁字）。
+    schema_file: Signal<String>,
+    /// 右栏下拉候选：当前 `schema_dir` 下的 *.toml 文件名。
     schema_opts: Signal<Vec<String>>,
-    /// 与 `schema_opts` 同序的完整路径，选中文件名后据此映射回绝对路径载入。
-    schema_paths: Signal<Vec<String>>,
     /// 当前已成功载入的路径（路径栏失焦时据此判断要不要重新解析）。
     loaded_path: Signal<String>,
     /// 左侧列表数据。
@@ -90,9 +93,11 @@ struct Ui {
 impl Ui {
     fn new() -> Self {
         Self {
-            path: signal(String::new()),
+            schema_dir: signal(String::new()),
+            dir_opts: signal(Vec::new()),
+            dir_paths: signal(Vec::new()),
+            schema_file: signal(String::new()),
             schema_opts: signal(Vec::new()),
-            schema_paths: signal(Vec::new()),
             loaded_path: signal(String::new()),
             dicts: signal(Vec::new()),
             sel: signal(String::new()),
@@ -1104,53 +1109,96 @@ const RESTART_TIMEOUT: Duration = Duration::from_secs(25);
 /// 服务进程名。
 const WIND_INPUT_EXE: &str = "wind_input.exe";
 
-/// 「路径下拉」候选：正在运行的 wind_input.exe 所在目录下 `userdata\schemas\*.toml`。
-/// 服务没在跑就拿不到 exe 路径，返回空列表——下拉为空，不弹错也不瞎猜别的位置；
-/// 之后服务起来了，点一次「重新加载」即可刷新候选。
-fn schema_candidates() -> Vec<String> {
-    running_wind_input()
-        .and_then(|exe| exe.parent().map(|p| p.join("userdata").join("schemas")))
-        .map(|d| list_toml_in(&d))
-        .unwrap_or_default()
-}
-
-/// 把完整路径候选拆成（文件名列表，完整路径列表）供下拉用。
-/// 弹层行高固定，长路径会折行裁字，所以列表只显示文件名；选中后再映射回完整路径。
-fn split_candidates(paths: &[String]) -> (Vec<String>, Vec<String>) {
-    let names = paths
+/// 从正在运行的 wind_input.exe 推出两个方案文件夹：程序自带 `data\schemas`
+/// 与用户配置 `userdata\schemas`。服务没跑就返回空，不瞎猜路径；
+/// 服务启动后点「重新加载」即可补扫。
+fn schema_folders() -> Vec<String> {
+    let Some(exe) = running_wind_input() else {
+        return Vec::new();
+    };
+    let Some(dir) = exe.parent() else {
+        return Vec::new();
+    };
+    ["data", "userdata"]
         .iter()
-        .map(|p| {
-            Path::new(p)
-                .file_name()
-                .map(|f| f.to_string_lossy().into_owned())
-                .unwrap_or_else(|| p.clone())
-        })
-        .collect();
-    (names, paths.to_vec())
+        .map(|sub| dir.join(sub).join("schemas").display().to_string())
+        .collect()
 }
 
-/// 刷新路径下拉候选：写 `schema_opts`（文件名）与 `schema_paths`（完整路径）两个信号。
-fn refresh_schema_candidates(ui: &Ui) {
-    let cands = schema_candidates();
-    let (names, fulls) = split_candidates(&cands);
-    ui.schema_opts.set(names);
-    ui.schema_paths.set(fulls);
+/// 文件夹下拉的短标签：只显示目录名 / 来源，避免完整路径在固定行高里折行裁字。
+fn folder_label(path: &str, prefix: &str) -> String {
+    let leaf = Path::new(path)
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| String::from("（未选择）"));
+    format!("{prefix}：{leaf}")
 }
 
-/// 输入框里的文本 → 要载入的路径：与某个候选文件名一致就映射回完整路径，
-/// 否则原样返回（当手输路径处理）。
-fn resolve_picked(ui: &Ui, raw: &str) -> String {
-    let t = raw.trim();
-    if let Some(i) = ui.schema_opts.get().iter().position(|o| o == t) {
-        if let Some(full) = ui.schema_paths.get().get(i) {
+/// 刷新左栏下拉：当前文件夹排最前（保证框里显示的值能再选回来），
+/// 后面接运行中 wind_input.exe 的 data\schemas、userdata\schemas。
+/// 标签短、真实路径同序存 `dir_paths`；去重、不区分大小写（Windows 路径）。
+fn refresh_folder_candidates(ui: &Ui) {
+    let cur = ui.schema_dir.get();
+    let mut paths: Vec<String> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    let mut push = |p: String, label: String| {
+        if !p.is_empty()
+            && !paths
+                .iter()
+                .any(|x: &String| x.eq_ignore_ascii_case(&p))
+        {
+            paths.push(p);
+            labels.push(label);
+        }
+    };
+    push(cur.clone(), folder_label(&cur, "当前"));
+    for (p, (src, sub)) in schema_folders().into_iter().zip([
+        ("程序自带", "data"),
+        ("用户配置", "userdata"),
+    ]) {
+        push(p, format!("{src}：{sub}\\schemas"));
+    }
+    ui.dir_paths.set(paths);
+    ui.dir_opts.set(labels);
+}
+
+/// 左栏文本 → 真实文件夹：与某个短标签一致就映射回完整路径，否则当手输路径。
+fn resolve_folder(ui: &Ui, raw: &str) -> String {
+    let t = raw.trim().trim_matches('"');
+    if let Some(i) = ui.dir_opts.get().iter().position(|o| o == t) {
+        if let Some(full) = ui.dir_paths.get().get(i) {
             return full.clone();
         }
     }
-    raw.to_string()
+    t.to_string()
+}
+
+/// 把完整路径拆成（文件夹，文件名）；没有文件夹部分时退回 `.`。
+fn split_schema_path(raw: &str) -> (String, String) {
+    let t = raw.trim().trim_matches('"');
+    let p = Path::new(t);
+    let file = p
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = p
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| String::from("."));
+    (dir, file)
+}
+
+/// 当前两栏拼出的完整方案路径。
+fn schema_full_path(ui: &Ui) -> String {
+    Path::new(&ui.schema_dir.get())
+        .join(ui.schema_file.get())
+        .display()
+        .to_string()
 }
 
 /// 目录下的 `*.toml` 绝对路径，按名字排序；目录不存在或读不了就是空。
-/// （从 schema_candidates 抽出来是为了能脱离「服务在跑」单独测。）
 fn list_toml_in(dir: &Path) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -1165,6 +1213,70 @@ fn list_toml_in(dir: &Path) -> Vec<String> {
         .collect();
     out.sort();
     out
+}
+
+/// 只取文件名当右栏候选：弹层行高固定，完整路径会折行被裁掉。
+fn schema_file_names(dir: &str) -> Vec<String> {
+    list_toml_in(Path::new(dir))
+        .iter()
+        .map(|p| {
+            Path::new(p)
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.clone())
+        })
+        .collect()
+}
+
+/// 左栏文件夹变了：刷新右栏候选；原文件名不在新文件夹里就改选第一个，
+/// 一个都没有就清空并提示，绝不静默留着旧方案的路径。
+fn apply_folder(ctx: Option<&mut EventCtx>, st: &Rc<Store>, ui: &Ui, raw: &str) {
+    ui.schema_dir.set(resolve_folder(ui, raw));
+    refresh_folder_candidates(ui);
+    let names = schema_file_names(&ui.schema_dir.get());
+    ui.schema_opts.set(names.clone());
+    if names.is_empty() {
+        ui.schema_file.set(String::new());
+        ui.status.set(String::from("这个文件夹下没有 *.toml 方案文件"));
+        return;
+    }
+    let cur = ui.schema_file.get();
+    if !names.contains(&cur) {
+        ui.schema_file.set(names[0].clone());
+    }
+    let p = schema_full_path(ui);
+    if p.trim() == ui.loaded_path.get() {
+        return;
+    }
+    if let Err(e) = load_path(st, ui, &p) {
+        ui.status.set(e.clone());
+        if let Some(ctx) = ctx {
+            ctx.toast_err(e);
+        }
+    }
+}
+
+/// 右栏文件名 / 完整路径回车：带分隔符的文本按完整路径解析并回填两栏，
+/// 否则只当文件名。拼接后走正常载入链路。
+fn apply_schema_file(ctx: &mut EventCtx, st: &Rc<Store>, ui: &Ui, raw: &str) {
+    let t = raw.trim().trim_matches('"');
+    if t.contains('/') || t.contains('\\') {
+        let (dir, file) = split_schema_path(t);
+        ui.schema_dir.set(dir);
+        refresh_folder_candidates(ui);
+        ui.schema_opts.set(schema_file_names(&ui.schema_dir.get()));
+        ui.schema_file.set(file);
+    } else {
+        ui.schema_file.set(t.to_string());
+    }
+    let p = schema_full_path(ui);
+    if p.trim() == ui.loaded_path.get() {
+        return;
+    }
+    if let Err(e) = load_path(st, ui, &p) {
+        ui.status.set(e.clone());
+        ctx.toast_err(e);
+    }
 }
 
 /// 正在运行的 `wind_input.exe` 的可执行路径（工具快照 + QueryFullProcessImageNameW）。
@@ -1545,9 +1657,13 @@ fn main() {
     let start = pos_schema
         .or_else(|| arg_value("--schema"))
         .unwrap_or_else(|| DEFAULT_SCHEMA.to_string());
-    // 路径下拉候选：wind_input.exe 目录下 userdata\schemas\*.toml（服务没跑则为空）。
-    refresh_schema_candidates(&ui);
-    ui.path.set(start.clone());
+    // 参数路径拆成两栏：左文件夹、右文件名。再刷新左栏自动探测候选和右栏 toml 列表。
+    let (start_dir, start_file) = split_schema_path(&start);
+    ui.schema_dir.set(start_dir);
+    ui.schema_file.set(start_file);
+    refresh_folder_candidates(&ui);
+    ui.schema_opts
+        .set(schema_file_names(&ui.schema_dir.get()));
     if let Err(e) = load_path(&st, &ui, &start) {
         ui.summary.set(format!("载入失败：{e}"));
         ui.status.set(e);
@@ -1664,11 +1780,9 @@ fn main() {
                     return;
                 };
                 let s = p.display().to_string();
-                ui_d.path.set(s.clone());
-                if let Err(e) = load_path(&st_d, &ui_d, &s) {
-                    ui_d.status.set(e.clone());
-                    ctx.toast_err(e);
-                } else {
+                let before = ui_d.loaded_path.get();
+                apply_schema_file(ctx, &st_d, &ui_d, &s);
+                if ui_d.loaded_path.get() != before {
                     ctx.toast(format!("已载入 {}", p.display()));
                 }
             }
@@ -1746,29 +1860,27 @@ fn run_edit_only(st: &Rc<Store>, ui: Ui, want_dark: bool) {
 /// 自绘标题栏（窗口是无边框的）：程序标题 + 方案文件路径栏 + 工具按钮 + 窗口按钮。
 /// 整条可拖动移窗；输入框与按钮是可聚焦控件，不会被当成拖动区吞掉点击。
 fn title_bar(ui: &Ui, st: &Rc<Store>, dark: Signal<bool>, theme_h: ThemeHandle) -> Element {
-    let path_input = {
+    // 左栏：文件夹，可手输 / 下拉选自动探测目录 / 用「浏览…」选。
+    let dir_input = {
         let st_c = st.clone();
         let ui_c = ui.clone();
-        // 可输入的下拉框：右端下拉箭头列出 wind_input.exe 目录下
-        // userdata\schemas\*.toml（命令直通车场景的固定位置），选中即载入；
-        // 列表只显示文件名（弹层行高固定，放完整长路径会折行裁字），
-        // 选中 / 手输文件名回车都会映射回完整路径；也照旧能手输任意路径。
-        Element::combo_box(ui.path, Vec::<String>::new())
-            .options_signal(ui.schema_opts)
-            .weight(2.0)
-            .max_width(480)
-            .tooltip("下拉列出 wind_input.exe 目录下 userdata\\schemas\\ 里的方案；\n也可直接输入路径后回车载入。候选随「重新加载」刷新")
+        Element::combo_box(ui.schema_dir, Vec::<String>::new())
+            .options_signal(ui.dir_opts)
+            .width(240)
             .on_commit(move |ctx| {
-                let raw = ui_c.path.get();
-                let p = resolve_picked(&ui_c, &raw);
-                if p.trim() == ui_c.loaded_path.get() {
-                    return; // 只是路过这个输入框，不用整份重载
-                }
-                ui_c.path.set(p.clone()); // 框里回显完整路径
-                if let Err(e) = load_path(&st_c, &ui_c, &p) {
-                    ui_c.status.set(e.clone());
-                    ctx.toast_err(e);
-                }
+                apply_folder(Some(ctx), &st_c, &ui_c, &ui_c.schema_dir.get());
+            })
+    };
+
+    // 右栏：上面文件夹里的 *.toml，只显示文件名（长路径在弹层里会折行裁字）。
+    let file_input = {
+        let st_c = st.clone();
+        let ui_c = ui.clone();
+        Element::combo_box(ui.schema_file, Vec::<String>::new())
+            .options_signal(ui.schema_opts)
+            .width(240)
+            .on_commit(move |ctx| {
+                apply_schema_file(ctx, &st_c, &ui_c, &ui_c.schema_file.get());
             })
     };
 
@@ -1776,24 +1888,16 @@ fn title_bar(ui: &Ui, st: &Rc<Store>, dark: Signal<bool>, theme_h: ThemeHandle) 
         let st_c = st.clone();
         let ui_c = ui.clone();
         Element::button("浏览…").small().on_click(move |ctx| {
-            let start = ui_c.path.get();
-            let mut dlg = PickDialog::new()
-                .title("选择 WindInput 方案文件")
-                .filter("方案文件 (*.schema.toml)", &["toml"]);
-            if let Some(dir) = Path::new(&start).parent() {
-                if dir.is_dir() {
-                    dlg = dlg.directory(dir);
-                }
+            let start = ui_c.schema_dir.get();
+            let mut dlg = PickDialog::new().title("选择 WindInput 方案文件夹");
+            if Path::new(&start).is_dir() {
+                dlg = dlg.directory(&start);
             }
             let st_r = st_c.clone();
             let ui_r = ui_c.clone();
-            ctx.request_pick_file(dlg, move |picked| {
+            ctx.request_pick_folder(dlg, move |picked| {
                 let Some(p) = picked else { return };
-                let s = p.display().to_string();
-                ui_r.path.set(s.clone());
-                if let Err(e) = load_path(&st_r, &ui_r, &s) {
-                    ui_r.status.set(e);
-                }
+                apply_folder(None, &st_r, &ui_r, &p.display().to_string());
             });
         })
     };
@@ -1806,9 +1910,11 @@ fn title_bar(ui: &Ui, st: &Rc<Store>, dark: Signal<bool>, theme_h: ThemeHandle) 
             .outline()
             .small()
             .on_click(move |ctx| {
-                // 顺手刷新路径下拉候选：服务刚起来的话，这一下就能扫到 schemas 目录。
-                refresh_schema_candidates(&ui_c);
-                let p = ui_c.path.get();
+                // 服务刚起来的话，这一下就能扫到两个自动探测的 schemas 目录。
+                refresh_folder_candidates(&ui_c);
+                ui_c.schema_opts
+                    .set(schema_file_names(&ui_c.schema_dir.get()));
+                let p = schema_full_path(&ui_c);
                 if let Err(e) = load_path(&st_c, &ui_c, &p) {
                     ui_c.status.set(e.clone());
                     ctx.toast_err(e);
@@ -1858,8 +1964,9 @@ fn title_bar(ui: &Ui, st: &Rc<Store>, dark: Signal<bool>, theme_h: ThemeHandle) 
                 .fg_role(Role::Text)
                 .max_lines(1),
         )
-        .child(path_input)
-        // 浏览 / 重新加载 紧贴路径栏右侧；主题按钮与窗口按钮留在最右。
+        .child(dir_input)
+        .child(file_input)
+        // 浏览 / 重新加载 紧贴双栏路径区右侧；主题按钮与窗口按钮留在最右。
         .child(browse)
         .child(reload)
         .child(Element::flex_spacer())
@@ -1951,7 +2058,7 @@ fn help_body() -> Element {
         .spacing(8)
         .child(head("基本用法"))
         .child(line(
-            "路径栏输入或从下拉选择方案 *.schema.toml，回车载入；下拉列出的是 wind_input.exe 目录下 userdata\\schemas\\ 里的方案，「重新加载」会刷新候选。",
+            "路径分两栏：左边输入 / 浏览选择方案文件夹，右边下拉选择该文件夹下的 *.toml；文件夹下拉里还有运行中 wind_input.exe 的 data\\schemas 与 userdata\\schemas，「重新加载」可刷新候选。",
         ))
         .child(line(
             "左侧选中词库后，右侧列出词条：双击复制词条；右键可修改 / 复制到 / 移动到 / 直接删除 / 注释隐藏（注释词条编码前带 #）。",
@@ -4404,29 +4511,100 @@ mod tests {
     }
 
     #[test]
-    fn split_candidates_shows_filenames_keeps_full_paths() {
-        let paths = vec![
-            String::from(r"X:\Program\WindInput\userdata\schemas\ime_pinyin.schema.toml"),
-            String::from(r"X:\Program\WindInput\userdata\schemas\ime_wubi86.schema.toml"),
-        ];
-        let (names, fulls) = split_candidates(&paths);
-        assert_eq!(names, ["ime_pinyin.schema.toml", "ime_wubi86.schema.toml"]);
-        assert_eq!(fulls, paths);
+    fn split_schema_path_splits_argv_into_two_fields() {
+        assert_eq!(
+            split_schema_path(r"\Temp\schemas\ime_wubi86.schema.toml"),
+            (
+                String::from(r"\Temp\schemas"),
+                String::from("ime_wubi86.schema.toml")
+            )
+        );
+        assert_eq!(
+            split_schema_path(r"X:\Program\WindInput\userdata\schemas\a.TOML"),
+            (
+                String::from(r"X:\Program\WindInput\userdata\schemas"),
+                String::from("a.TOML")
+            )
+        );
+        assert_eq!(split_schema_path("only.toml"), (String::from("."), String::from("only.toml")));
     }
 
     #[test]
-    fn resolve_picked_maps_filename_back_to_full_path() {
+    fn schema_file_names_are_short_and_sorted() {
+        let dir = std::env::temp_dir().join(format!("wis_names_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b.toml"), "").unwrap();
+        std::fs::write(dir.join("a.toml"), "").unwrap();
+        std::fs::write(dir.join("c.yaml"), "").unwrap();
+        assert_eq!(
+            schema_file_names(&dir.display().to_string()),
+            ["a.toml", "b.toml"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_folder_maps_short_label_back_to_full_path() {
         let ui = Ui::new();
-        ui.schema_opts
-            .set(vec![String::from("a.toml"), String::from("b.toml")]);
-        ui.schema_paths.set(vec![
-            String::from(r"X:\s\a.toml"),
-            String::from(r"X:\s\b.toml"),
+        ui.dir_opts.set(vec![
+            String::from("当前：test_schemas"),
+            String::from("程序自带：data\\schemas"),
+            String::from("用户配置：userdata\\schemas"),
         ]);
-        assert_eq!(resolve_picked(&ui, "b.toml"), r"X:\s\b.toml");
-        assert_eq!(resolve_picked(&ui, "  a.toml  "), r"X:\s\a.toml");
-        // 不在候选里的当手输路径原样返回。
-        assert_eq!(resolve_picked(&ui, r"Y:\other\c.toml"), r"Y:\other\c.toml");
+        ui.dir_paths.set(vec![
+            String::from(r"D:\work\test_schemas"),
+            String::from(r"X:\Program\WindInput\data\schemas"),
+            String::from(r"X:\Program\WindInput\userdata\schemas"),
+        ]);
+        assert_eq!(
+            resolve_folder(&ui, "用户配置：userdata\\schemas"),
+            r"X:\Program\WindInput\userdata\schemas"
+        );
+        assert_eq!(resolve_folder(&ui, r"Y:\typed\folder"), r"Y:\typed\folder");
+    }
+
+    #[test]
+    fn apply_folder_refreshes_files_and_loads_first() {
+        let base = std::env::temp_dir().join(format!("wis_folder_{}", std::process::id()));
+        let (d1, d2) = (base.join("a"), base.join("b"));
+        for d in [&d1, &d2] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(
+                d.join("a.dict.yaml"),
+                "name: A\ncolumns: [code, text, weight]\n...\na\t工\t180\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            d1.join("first.toml"),
+            "[schema]\nid = \"f\"\nname = \"F\"\n\n[engine]\ntype = \"codetable\"\n\n[[dictionaries]]\nid = \"a\"\nlabel = \"A\"\npath = \"a.dict.yaml\"\ndefault = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d2.join("other.toml"),
+            "[schema]\nid = \"o\"\nname = \"O\"\n\n[engine]\ntype = \"codetable\"\n\n[[dictionaries]]\nid = \"a\"\nlabel = \"A\"\npath = \"a.dict.yaml\"\ndefault = true\n",
+        )
+        .unwrap();
+
+        let ui = Ui::new();
+        let st = Rc::new(Store::default());
+        ui.schema_dir.set(d1.display().to_string());
+        ui.schema_file.set(String::from("first.toml"));
+        apply_folder(None, &st, &ui, &d2.display().to_string());
+        assert_eq!(ui.schema_file.get(), "other.toml");
+        assert!(ui.loaded_path.get().ends_with("other.toml"), "{}", ui.loaded_path.get());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn schema_full_path_joins_two_fields() {
+        let ui = Ui::new();
+        ui.schema_dir.set(String::from(r"X:\s\data\schemas"));
+        ui.schema_file.set(String::from("ime_pinyin.schema.toml"));
+        assert_eq!(
+            schema_full_path(&ui),
+            r"X:\s\data\schemas\ime_pinyin.schema.toml"
+        );
     }
 
     #[test]
