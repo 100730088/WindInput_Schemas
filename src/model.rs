@@ -18,6 +18,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::encoder;
+
 // ---------------------------------------------------------------------------
 // 方案
 // ---------------------------------------------------------------------------
@@ -33,6 +35,8 @@ pub struct SchemaInfo {
     /// 文件里是否真的出现了 `[[dictionaries]]` 段（混输方案没有）。
     pub has_dict_section: bool,
     pub dicts: Vec<DictMeta>,
+    /// `[encoder]` 词组编码规则；缺段时为空配置。
+    pub encoder: encoder::Config,
     pub warnings: Vec<String>,
 }
 
@@ -145,6 +149,7 @@ pub fn load_schema(path: &Path) -> Result<SchemaInfo, String> {
     if let Some(engine) = root.get("engine") {
         info.engine_type = get_str(engine, "type").unwrap_or_default();
     }
+    info.encoder = encoder::Config::parse(root.get("encoder"));
 
     // —— [[dictionaries]] ——
     if let Some(arr) = root.get("dictionaries").and_then(|v| v.as_array()) {

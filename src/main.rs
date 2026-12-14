@@ -11,6 +11,7 @@
 
 mod detail_table;
 mod edit;
+mod encoder;
 mod model;
 
 use std::cell::{Cell, RefCell};
@@ -21,12 +22,15 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windui::core::EventCtx;
-use windui::event::{CursorShape, Key};
+use windui::event::{CursorShape, Key, MenuRequest};
 use windui::prelude::*;
 
 
-/// 首次启动默认指向的方案文件。
+/// 首次启动默认指向的方案文件（探测不到清风配置时的兜底）。
 const DEFAULT_SCHEMA: &str = r"R:\Temp\schemas\ime_wubi86.schema.toml";
+
+/// 加词窗口的稳定 key：确认窗写入成功后要跨窗口关掉它。
+const ADD_WINDOW_KEY: &str = "windinput-schemas:add-entry";
 
 /// 左列最上面那行「全部已启用词条」的虚拟 key（不是方案里真实存在的词库）。
 const ALL_KEY: &str = "#all:enabled";
@@ -46,10 +50,13 @@ struct Ui {
     dir_opts: Signal<Vec<String>>,
     /// 与 `dir_opts` 同序的真实文件夹路径，选中短标签后据此映射。
     dir_paths: Signal<Vec<String>>,
-    /// 右栏：方案文件名（弹层行高固定，只放短文件名，不折行裁字）。
+    /// 右栏：方案文件的短名（去掉 .schema.toml 后缀）。combo 的勾靠 signal 文本 == 选项文本，
+    /// 所以这里必须存短名、且 `schema_opts` 也存短名，勾才会出现在当前项上。
     schema_file: Signal<String>,
-    /// 右栏下拉候选：当前 `schema_dir` 下的 *.toml 文件名。
+    /// 右栏下拉候选：当前 `schema_dir` 下的 *.toml 短名（与 `schema_paths` 同序）。
     schema_opts: Signal<Vec<String>>,
+    /// 与 `schema_opts` 同序的完整文件名（含 .schema.toml），拼真实路径时用。
+    schema_paths: Signal<Vec<String>>,
     /// 当前已成功载入的路径（路径栏失焦时据此判断要不要重新解析）。
     loaded_path: Signal<String>,
     /// 左侧列表数据。
@@ -98,6 +105,7 @@ impl Ui {
             dir_paths: signal(Vec::new()),
             schema_file: signal(String::new()),
             schema_opts: signal(Vec::new()),
+            schema_paths: signal(Vec::new()),
             loaded_path: signal(String::new()),
             dicts: signal(Vec::new()),
             sel: signal(String::new()),
@@ -1109,58 +1117,51 @@ const RESTART_TIMEOUT: Duration = Duration::from_secs(25);
 /// 服务进程名。
 const WIND_INPUT_EXE: &str = "wind_input.exe";
 
-/// 从正在运行的 wind_input.exe 推出两个方案文件夹：程序自带 `data\schemas`
-/// 与用户配置 `userdata\schemas`。服务没跑就返回空，不瞎猜路径；
-/// 服务启动后点「重新加载」即可补扫。
-fn schema_folders() -> Vec<String> {
-    let Some(exe) = running_wind_input() else {
-        return Vec::new();
-    };
-    let Some(dir) = exe.parent() else {
+/// 两个固定候选的真实路径：程序配置 = `<root>\data\schemas`，
+/// 用户配置 = `<root>\userdata\schemas`。基准目录优先取运行中 wind_input.exe 所在目录；
+/// 服务没跑时从当前方案目录反推两级，这样下拉始终有两项可选（手输路径不受影响）。
+fn schema_folders(cur: &str) -> Vec<String> {
+    let root = running_wind_input()
+        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+        .or_else(|| {
+            Path::new(cur)
+                .parent()
+                .and_then(|s| s.parent())
+                .map(|r| r.to_path_buf())
+        });
+    let Some(root) = root else {
         return Vec::new();
     };
     ["data", "userdata"]
         .iter()
-        .map(|sub| dir.join(sub).join("schemas").display().to_string())
+        .map(|sub| root.join(sub).join("schemas").display().to_string())
         .collect()
 }
 
-/// 文件夹下拉的短标签：只显示目录名 / 来源，避免完整路径在固定行高里折行裁字。
-fn folder_label(path: &str, prefix: &str) -> String {
-    let leaf = Path::new(path)
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| String::from("（未选择）"));
-    format!("{prefix}：{leaf}")
-}
-
-/// 刷新左栏下拉：当前文件夹排最前（保证框里显示的值能再选回来），
-/// 后面接运行中 wind_input.exe 的 data\schemas、userdata\schemas。
-/// 标签短、真实路径同序存 `dir_paths`；去重、不区分大小写（Windows 路径）。
+/// 刷新左栏下拉：固定两项完整路径。选项文本必须等于 `schema_dir` 里的完整路径，
+/// combo_box 才会给当前项打勾（它的勾只认 signal 文本与选项文本完全相等）。
+/// 与选项同序的真实路径仍存 `dir_paths` 供 `resolve_folder` 映射；去重、不区分大小写。
 fn refresh_folder_candidates(ui: &Ui) {
     let cur = ui.schema_dir.get();
     let mut paths: Vec<String> = Vec::new();
-    let mut labels: Vec<String> = Vec::new();
-    let mut push = |p: String, label: String| {
+    for p in schema_folders(&cur) {
         if !p.is_empty()
             && !paths
                 .iter()
                 .any(|x: &String| x.eq_ignore_ascii_case(&p))
         {
             paths.push(p);
-            labels.push(label);
         }
-    };
-    push(cur.clone(), folder_label(&cur, "当前"));
-    for (p, (src, sub)) in schema_folders().into_iter().zip([
-        ("程序自带", "data"),
-        ("用户配置", "userdata"),
-    ]) {
-        push(p, format!("{src}：{sub}\\schemas"));
     }
+    // 路径分隔符会破坏 signal==选项 的相等判定（打勾靠它）：
+    // argv 里的 `X:/...` 经 Path 处理后仍是正斜杠，而 schema_folders 生成的是反斜杠。
+    // 当前目录若与某个候选只是分隔符不同，就把 signal 对齐到候选文本，勾才会出现。
+    let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    if let Some(aligned) = paths.iter().find(|p| norm(p) == norm(&cur)) {
+        ui.schema_dir.set(aligned.clone());
+    }
+    ui.dir_opts.set(paths.clone());
     ui.dir_paths.set(paths);
-    ui.dir_opts.set(labels);
 }
 
 /// 左栏文本 → 真实文件夹：与某个短标签一致就映射回完整路径，否则当手输路径。
@@ -1190,10 +1191,19 @@ fn split_schema_path(raw: &str) -> (String, String) {
     (dir, file)
 }
 
-/// 当前两栏拼出的完整方案路径。
+/// 当前两栏拼出的完整方案路径。右栏存的是短名（去后缀），这里按 `schema_opts` 的下标
+/// 从 `schema_paths` 取回完整文件名；短名不在候选里（手输 / 不带后缀的特殊文件）就原样用。
 fn schema_full_path(ui: &Ui) -> String {
+    let short = ui.schema_file.get();
+    let full = ui
+        .schema_opts
+        .get()
+        .iter()
+        .position(|o| o == &short)
+        .and_then(|i| ui.schema_paths.get().get(i).cloned())
+        .unwrap_or_else(|| short.clone());
     Path::new(&ui.schema_dir.get())
-        .join(ui.schema_file.get())
+        .join(full)
         .display()
         .to_string()
 }
@@ -1215,17 +1225,72 @@ fn list_toml_in(dir: &Path) -> Vec<String> {
     out
 }
 
-/// 只取文件名当右栏候选：弹层行高固定，完整路径会折行被裁掉。
-fn schema_file_names(dir: &str) -> Vec<String> {
+/// 去掉方案文件名的 `.schema.toml` 后缀（大小写不敏感），只留主名。
+/// 例：`ime_wubi86.schema.toml` → `ime_wubi86`；`a.toml` → `a`。
+fn strip_schema_suffix(name: &str) -> String {
+    const SUFFIX: &str = ".schema.toml";
+    if name.len() > SUFFIX.len() && name[name.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+    {
+        name[..name.len() - SUFFIX.len()].to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// 右栏候选：返回（短名, 完整文件名）同序对。短名去掉 `.schema.toml` 后缀，
+/// 既不折行裁字，也让 signal 文本与选项文本一致以显示 combo 的勾。
+fn schema_file_pairs(dir: &str) -> Vec<(String, String)> {
     list_toml_in(Path::new(dir))
         .iter()
         .map(|p| {
-            Path::new(p)
+            let full = Path::new(p)
                 .file_name()
                 .map(|f| f.to_string_lossy().into_owned())
-                .unwrap_or_else(|| p.clone())
+                .unwrap_or_else(|| p.clone());
+            (strip_schema_suffix(&full), full)
         })
         .collect()
+}
+
+/// 清风自己的默认方案：`userdata\config.toml` 里 `[schema] active`。
+/// 这是引擎当前真正启用的方案，比硬编码路径可靠。
+fn active_schema_name(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join("userdata").join("config.toml")).ok()?;
+    let v: toml::Value = toml::from_str(&text).ok()?;
+    v.get("schema")?
+        .get("active")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// 从候选文件夹里取兜底方案：第一个是「程序配置」`<root>\data\schemas`，
+/// 取它下面按文件名排序的第一份 *.toml。探测不到或目录为空时返回 None。
+fn default_schema_in(folders: &[String]) -> Option<String> {
+    let dir = folders.first()?;
+    let (_, full) = schema_file_pairs(dir).into_iter().next()?;
+    Some(Path::new(dir).join(full).display().to_string())
+}
+
+/// 无参数启动时默认选中的方案：
+/// 1) 运行中 wind_input.exe 的 `userdata\config.toml` 里 `[schema] active` 指定的方案
+///    （先 userdata\schemas、再 data\schemas）；
+/// 2) 找不到配置 / 服务没跑时退回「程序配置」目录第一份方案；
+/// 3) 都没有才退回旧的硬编码路径。
+fn default_program_schema() -> String {
+    let folders = schema_folders("");
+    if let Some(root) = running_wind_input().and_then(|exe| exe.parent().map(Path::to_path_buf)) {
+        if let Some(name) = active_schema_name(&root) {
+            let file = format!("{name}.schema.toml");
+            // 用户配置优先于程序自带：服务当前用的就是它。
+            for dir in folders.iter().rev() {
+                let p = Path::new(dir).join(&file);
+                if p.is_file() {
+                    return p.display().to_string();
+                }
+            }
+        }
+    }
+    default_schema_in(&folders).unwrap_or_else(|| DEFAULT_SCHEMA.to_string())
 }
 
 /// 左栏文件夹变了：刷新右栏候选；原文件名不在新文件夹里就改选第一个，
@@ -1233,16 +1298,19 @@ fn schema_file_names(dir: &str) -> Vec<String> {
 fn apply_folder(ctx: Option<&mut EventCtx>, st: &Rc<Store>, ui: &Ui, raw: &str) {
     ui.schema_dir.set(resolve_folder(ui, raw));
     refresh_folder_candidates(ui);
-    let names = schema_file_names(&ui.schema_dir.get());
-    ui.schema_opts.set(names.clone());
-    if names.is_empty() {
+    let pairs = schema_file_pairs(&ui.schema_dir.get());
+    let shorts: Vec<String> = pairs.iter().map(|(s, _)| s.clone()).collect();
+    let fulls: Vec<String> = pairs.into_iter().map(|(_, f)| f).collect();
+    ui.schema_opts.set(shorts.clone());
+    ui.schema_paths.set(fulls);
+    if shorts.is_empty() {
         ui.schema_file.set(String::new());
         ui.status.set(String::from("这个文件夹下没有 *.toml 方案文件"));
         return;
     }
     let cur = ui.schema_file.get();
-    if !names.contains(&cur) {
-        ui.schema_file.set(names[0].clone());
+    if !shorts.contains(&cur) {
+        ui.schema_file.set(shorts[0].clone());
     }
     let p = schema_full_path(ui);
     if p.trim() == ui.loaded_path.get() {
@@ -1264,10 +1332,15 @@ fn apply_schema_file(ctx: &mut EventCtx, st: &Rc<Store>, ui: &Ui, raw: &str) {
         let (dir, file) = split_schema_path(t);
         ui.schema_dir.set(dir);
         refresh_folder_candidates(ui);
-        ui.schema_opts.set(schema_file_names(&ui.schema_dir.get()));
-        ui.schema_file.set(file);
+        let pairs = schema_file_pairs(&ui.schema_dir.get());
+        let shorts: Vec<String> = pairs.iter().map(|(s, _)| s.clone()).collect();
+        let fulls: Vec<String> = pairs.into_iter().map(|(_, f)| f).collect();
+        ui.schema_opts.set(shorts);
+        ui.schema_paths.set(fulls);
+        // 拖入 / 手输的是完整文件名，回填成短名，保证 signal 与下拉选项一致（打勾）。
+        ui.schema_file.set(strip_schema_suffix(&file));
     } else {
-        ui.schema_file.set(t.to_string());
+        ui.schema_file.set(strip_schema_suffix(t));
     }
     let p = schema_full_path(ui);
     if p.trim() == ui.loaded_path.get() {
@@ -1656,14 +1729,17 @@ fn main() {
 
     let start = pos_schema
         .or_else(|| arg_value("--schema"))
-        .unwrap_or_else(|| DEFAULT_SCHEMA.to_string());
+        .unwrap_or_else(default_program_schema);
     // 参数路径拆成两栏：左文件夹、右文件名。再刷新左栏自动探测候选和右栏 toml 列表。
     let (start_dir, start_file) = split_schema_path(&start);
     ui.schema_dir.set(start_dir);
-    ui.schema_file.set(start_file);
+    ui.schema_file.set(strip_schema_suffix(&start_file));
     refresh_folder_candidates(&ui);
+    let pairs = schema_file_pairs(&ui.schema_dir.get());
     ui.schema_opts
-        .set(schema_file_names(&ui.schema_dir.get()));
+        .set(pairs.iter().map(|(s, _)| s.clone()).collect());
+    ui.schema_paths
+        .set(pairs.into_iter().map(|(_, f)| f).collect());
     if let Err(e) = load_path(&st, &ui, &start) {
         ui.summary.set(format!("载入失败：{e}"));
         ui.status.set(e);
@@ -1708,11 +1784,7 @@ fn main() {
     let mut app = App::new("WindInput词库管理", 1180, 760)
         // 无系统标题栏：方案文件那一行直接画进标题栏（自绘标题栏 + 自带窗口按钮）。
         .frameless()
-        .theme(if want_dark {
-            Theme::dark()
-        } else {
-            Theme::default()
-        });
+        .theme(app_theme(want_dark));
     let theme_h = app.theme_handle();
 
     // Ctrl+F 聚焦搜索框；Esc 只清空搜索，**绝不关闭主窗口**。
@@ -1813,15 +1885,13 @@ fn main() {
 /// 重码列表也是直接扫 `st.cache` 得来的，用不上表格那套。
 fn run_edit_only(st: &Rc<Store>, ui: Ui, want_dark: bool) {
     let init = add_init(st);
-    let app = App::new("加词", ADD_W, ADD_H)
+    let app = App::new("加词", ADD_W, add_height())
         .frameless()
+        // 与主窗里的加词子窗共用 key，确认写入后可由确认窗跨窗口关闭。
+        .single_window(ADD_WINDOW_KEY)
         // 单开加词窗时居中显示：命令直通车一键唤起，别落到角落里。
         .centered()
-        .theme(if want_dark {
-            Theme::dark()
-        } else {
-            Theme::default()
-        });
+        .theme(app_theme(want_dark));
     // 单开加词窗也要收重启结果：否则勾选「写入后重启服务」后，`wind_input restart`
     // 的子进程没人 try_wait，状态栏永远停在「正在重启」。
     let st_p = st.clone();
@@ -1834,10 +1904,16 @@ fn run_edit_only(st: &Rc<Store>, ui: Ui, want_dark: bool) {
 
     let Some(init) = init else {
         // 方案里一张能写的词库都没有：给句说明，别开个空窗让人干瞪眼。
+        let file_name = add_title_text(st);
+        let file_name = if file_name.is_empty() {
+            loaded_file_name(&ui)
+        } else {
+            file_name
+        };
         let body = Element::col()
             .fill()
             .bg_role(Role::Bg)
-            .child(add_title_bar())
+            .child(popup_title_bar("加词", file_name))
             .child(
                 Element::col()
                     .fill()
@@ -1866,7 +1942,7 @@ fn title_bar(ui: &Ui, st: &Rc<Store>, dark: Signal<bool>, theme_h: ThemeHandle) 
         let ui_c = ui.clone();
         Element::combo_box(ui.schema_dir, Vec::<String>::new())
             .options_signal(ui.dir_opts)
-            .width(240)
+            .width(320)
             .on_commit(move |ctx| {
                 apply_folder(Some(ctx), &st_c, &ui_c, &ui_c.schema_dir.get());
             })
@@ -1912,8 +1988,11 @@ fn title_bar(ui: &Ui, st: &Rc<Store>, dark: Signal<bool>, theme_h: ThemeHandle) 
             .on_click(move |ctx| {
                 // 服务刚起来的话，这一下就能扫到两个自动探测的 schemas 目录。
                 refresh_folder_candidates(&ui_c);
+                let pairs = schema_file_pairs(&ui_c.schema_dir.get());
                 ui_c.schema_opts
-                    .set(schema_file_names(&ui_c.schema_dir.get()));
+                    .set(pairs.iter().map(|(s, _)| s.clone()).collect());
+                ui_c.schema_paths
+                    .set(pairs.into_iter().map(|(_, f)| f).collect());
                 let p = schema_full_path(&ui_c);
                 if let Err(e) = load_path(&st_c, &ui_c, &p) {
                     ui_c.status.set(e.clone());
@@ -1922,30 +2001,44 @@ fn title_bar(ui: &Ui, st: &Rc<Store>, dark: Signal<bool>, theme_h: ThemeHandle) 
             })
     };
 
+    // 左上角 ☰ 菜单：把「主题切换 / 帮助」收进这里，标题栏不再平铺这两个按钮。
     // 文案随主题走：当前深色时显示「浅色」，点它就切过去（只在本次运行内生效）。
-    let theme_btn = Element::button(dark.map(|d| String::from(if *d { "浅色" } else { "深色" })))
-        .neutral()
-        .outline()
-        .small()
-        .tooltip("在深色 / 浅色主题之间切换（不记忆，下次启动仍是深色）")
-        .on_click(move |ctx| {
-            let v = !dark.get();
-            dark.set(v);
-            theme_h.set(if v { Theme::dark() } else { Theme::default() });
-            ctx.toast(if v {
-                "已切换到深色模式"
-            } else {
-                "已切换到浅色模式"
-            });
-        });
-
-    // 帮助：简要使用说明 + 命令直通车配置（可一键复制）。
-    let help_btn = Element::button("帮助")
-        .neutral()
-        .outline()
-        .small()
-        .tooltip("简要使用说明 + 清风输入法命令直通车配置")
-        .on_click(open_help);
+    let menu_btn = {
+        let theme_m = theme_h.clone();
+        Element::button("☰")
+            .neutral()
+            .outline()
+            .small()
+            .width(34)
+            .tooltip("菜单：切换主题 / 打开帮助")
+            .on_click(move |ctx| {
+                // `dark` 是 Copy 信号：直接按值捕获，不要在每次点击时再 clone。
+                let d = dark;
+                let t = theme_m.clone();
+                let theme_item = MenuItem::run(
+                    String::from(if d.get() { "浅色" } else { "深色" }),
+                    move |ctx| {
+                        let v = !d.get();
+                        d.set(v);
+                        t.set(app_theme(v));
+                        ctx.toast(if v {
+                            "已切换到深色模式"
+                        } else {
+                            "已切换到浅色模式"
+                        });
+                    },
+                    false,
+                );
+                let items = vec![
+                    theme_item,
+                    MenuItem::separator(),
+                    MenuItem::run("帮助", open_help, false),
+                ];
+                let mut req = MenuRequest::below(ctx.bounds(), items);
+                req.click_through = false;
+                ctx.show_menu_request(req);
+            })
+    };
 
     Element::row()
         .width_match()
@@ -1957,6 +2050,8 @@ fn title_bar(ui: &Ui, st: &Rc<Store>, dark: Signal<bool>, theme_h: ThemeHandle) 
         .border_role(Role::Divider, 1)
         .border_edges(Edges::BOTTOM)
         .window_drag()
+        // 左上角 ☰：主题 / 帮助都在它的菜单里。
+        .child(menu_btn)
         .child(
             Element::label("WindInput词库管理")
                 .font_size(12.5)
@@ -1966,14 +2061,11 @@ fn title_bar(ui: &Ui, st: &Rc<Store>, dark: Signal<bool>, theme_h: ThemeHandle) 
         )
         .child(dir_input)
         .child(file_input)
-        // 浏览 / 重新加载 紧贴双栏路径区右侧；主题按钮与窗口按钮留在最右。
+        // 浏览 / 重新加载 紧贴双栏路径区右侧；服务按钮与窗口按钮留在最右。
         .child(browse)
         .child(reload)
         .child(Element::flex_spacer())
-        .child(theme_btn)
-        // 紧挨主题按钮右边：帮助窗里放简要说明与命令直通车配置。
-        .child(help_btn)
-        // 紧挨帮助按钮右边：切完外观顺手就能让服务重新读配置 / 词库。
+        // 切完外观顺手就能让服务重新读配置 / 词库。
         .child(svc_button(st, ui))
         .child(
             Element::row()
@@ -2860,13 +2952,60 @@ fn fail(ctx: &mut EventCtx, ui: &Ui, e: String) {
 
 // —— 修改 ——
 
+/// 修改窗尺寸：宽固定，高按内容算，不写死 300（写死会在按钮下方留一大片空白）。
+const EDIT_W: i32 = 520;
+const EDIT_PAD: i32 = 18;
+/// 底部内边距单独收小，按钮行下方不留大块空白（上/左/右仍是 EDIT_PAD）。
+const EDIT_BOTTOM_PAD: i32 = 6;
+const EDIT_SPACING: i32 = 10;
+const EDIT_TITLE_H: i32 = 36;
+const EDIT_FIELD_H: i32 = 30;
+const EDIT_BTN_H: i32 = 30;
+
+/// 按内容算修改窗高度：标题栏 + 内边距 + 信息行 + 分隔线 + 3 个字段
+/// + 提示行 + 按钮行 + 各项间距。信息 / 提示行按字宽估算是否换行。
+fn edit_height(t: &TargetInfo) -> i32 {
+    let avail = (EDIT_W - EDIT_PAD * 2) as f32;
+    let rows = |s: &str, size: f32| -> i32 {
+        let w: f32 = s
+            .chars()
+            .map(|c| if c.is_ascii() { size * 0.55 } else { size })
+            .sum();
+        ((w / avail).ceil() as i32).clamp(1, 2)
+    };
+    let info = format!(
+        "{}  ·  第 {} 行{}",
+        t.file_name,
+        t.line + 1,
+        if t.sort.is_empty() {
+            String::new()
+        } else {
+            format!("  ·  分类 {}", t.sort)
+        }
+    );
+    let info_h = (rows(&info, 11.0) as f32 * 11.0 * 1.45).ceil() as i32;
+    // 提示与按钮同一行（左提示 / 右按钮），这行高取字段行高。
+    // 外层 6 个子项（信息 / 分隔线 / 3 字段 / 提示+按钮行）之间 5 个间距。
+    EDIT_TITLE_H
+        + EDIT_PAD + EDIT_BOTTOM_PAD
+        + info_h
+        + 1 // divider
+        + EDIT_FIELD_H * 3
+        + EDIT_BTN_H
+        + 5 * EDIT_SPACING
+        + 4 // 行高随字体 / 主题浮动，留一点余量
+}
+
 fn open_edit_dialog(ctx: &mut EventCtx, st: Rc<Store>, ui: Ui, t: TargetInfo) {
     let title = format!("修改词条 — {}", t.dict_name);
+    let h = edit_height(&t);
     ctx.open_window(
-        Window::new(title, 520, 300)
+        Window::new(title, EDIT_W, h)
             .modal(true)
             .resizable(false)
             .centered(true)
+            // 和修改确认弹窗一样不要系统标题栏：关闭走下方「取消」按钮。
+            .frameless(true)
             .content(move || edit_body(st, ui, t)),
     );
 }
@@ -2887,6 +3026,31 @@ fn field_row(label: &str, el: Element) -> Element {
         .child(el.weight(1.0))
 }
 
+/// 加词窗口里的两字标签：不撑固定 60px，间距与「目标词库、分类」行一致。
+fn short_field_label(label: &str) -> Element {
+    Element::label(label)
+        .font_size(12.0)
+        .fg_role(Role::TextMuted)
+        .max_lines(1)
+}
+
+/// 两个下拉框同一行：一个「目标词库、分类」标签，后面紧跟词库与分类两个下拉框。
+/// 控件都不挂 weight（保持 Wrap 内容自适应），由各自的 `min_width` 兜底宽度。
+fn dropdown_pair_row(dict: Element, sort: Element) -> Element {
+    Element::row()
+        .width_match()
+        .cross(Align::Center)
+        .spacing(8)
+        .child(
+            Element::label("目标词库、分类")
+                .font_size(12.0)
+                .fg_role(Role::TextMuted)
+                .max_lines(1),
+        )
+        .child(dict)
+        .child(sort)
+}
+
 fn edit_body(st: Rc<Store>, ui: Ui, t: TargetInfo) -> Element {
     let code = signal(t.code.clone());
     let text = signal(t.text.clone());
@@ -2905,82 +3069,91 @@ fn edit_body(st: Rc<Store>, ui: Ui, t: TargetInfo) -> Element {
             .tooltip("这份词库的 columns 里没有 weight 列，权重不会写进文件");
     }
 
+    let title_sub = format!("{}  {}", t.dict_name, t.file_name);
     Element::col()
         .fill()
         .bg_role(Role::Bg)
-        .padding(18)
-        .spacing(10)
+        .child(popup_title_bar("修改词条", title_sub))
         .child(
-            Element::label(format!("修改词条 · {}", t.dict_name))
-                .font_size(15.0)
-                .font_weight(600)
-                .fg_role(Role::Text)
-                .max_lines(1),
-        )
-        .child(
-            Element::label(format!(
-                "{}  ·  第 {} 行{}",
-                t.file_name,
-                t.line + 1,
-                if t.sort.is_empty() {
-                    String::new()
-                } else {
-                    format!("  ·  分类 {}", t.sort)
-                }
-            ))
-            .font_size(11.0)
-            .fg_role(Role::TextMuted)
-            .max_lines(1),
-        )
-        .child(Element::divider())
-        .child(field_row(
-            "编码",
-            Element::text_input(code, "编码")
-                .height(30)
+            Element::col()
                 .width_match()
-                .autofocus(),
-        ))
-        .child(field_row("词条", Element::text_input(text, "词条").height(30).width_match()))
-        .child(field_row("权重", w_input))
-        .child(
-            Element::label(if t.commented {
-                "这条当前被 `#` 注释隐藏，改完仍保持注释状态。"
-            } else {
-                "写入前会把原文件备份为 .bak。"
-            })
-            .font_size(11.0)
-            .fg_role(Role::TextSubtle)
-            .max_lines(1),
-        )
-        .child(Element::flex_spacer())
-        .child(
-            Element::row()
-                .width_match()
-                .cross(Align::Center)
-                .spacing(8)
-                .child(Element::flex_spacer())
+                .padding_edges(Insets::new(
+                    EDIT_PAD,
+                    EDIT_PAD,
+                    EDIT_PAD,
+                    EDIT_BOTTOM_PAD,
+                ))
+                .spacing(EDIT_SPACING)
                 .child(
-                    Element::button("取消")
-                        .neutral()
-                        .outline()
-                        .on_click(|ctx| ctx.request_close()),
+                    Element::label(format!(
+                        "{}  ·  第 {} 行{}",
+                        t.file_name,
+                        t.line + 1,
+                        if t.sort.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  ·  分类 {}", t.sort)
+                        }
+                    ))
+                    .font_size(11.0)
+                    .fg_role(Role::TextMuted)
+                    .max_lines(1),
                 )
-                .child(Element::button("确认修改").on_click(move |ctx| {
-                    let raw_code = code.get();
-                    let raw_text = text.get();
-                    let raw_weight = weight.get();
-                    match commit_edit(
-                        &st_ok,
-                        &ui_ok,
-                        &t_ok,
-                        &raw_code,
-                        &raw_text,
-                        &raw_weight,
-                    ) {
-                        Ok(m) => done(ctx, &st_ok, &ui_ok, m, &[t_ok.dict], ui_ok.row_sel.get()),
-                        Err(e) => fail(ctx, &ui_ok, e),
-                    }
-                })),
+                .child(Element::divider())
+                .child(field_row(
+                    "编码",
+                    Element::text_input(code, "编码")
+                        .height(30)
+                        .width_match()
+                        .autofocus(),
+                ))
+                .child(field_row("词条", Element::text_input(text, "词条").height(30).width_match()))
+                .child(field_row("权重", w_input))
+                .child(
+                    Element::row()
+                        .width_match()
+                        .cross(Align::Center)
+                        .spacing(8)
+                        .child(
+                            Element::label(if t.commented {
+                                "这条当前被 `#` 注释隐藏，改完仍保持注释状态。"
+                            } else {
+                                "写入前会把原文件备份为 .bak。"
+                            })
+                            .font_size(11.0)
+                            .fg_role(Role::TextSubtle)
+                            .max_lines(1),
+                        )
+                        .child(Element::flex_spacer())
+                        .child(Element::button("确认修改").on_click(move |ctx| {
+                            let raw_code = code.get();
+                            let raw_text = text.get();
+                            let raw_weight = weight.get();
+                            match commit_edit(
+                                &st_ok,
+                                &ui_ok,
+                                &t_ok,
+                                &raw_code,
+                                &raw_text,
+                                &raw_weight,
+                            ) {
+                                Ok(m) => done(
+                                    ctx,
+                                    &st_ok,
+                                    &ui_ok,
+                                    m,
+                                    &[t_ok.dict],
+                                    ui_ok.row_sel.get(),
+                                ),
+                                Err(e) => fail(ctx, &ui_ok, e),
+                            }
+                        }))
+                        .child(
+                            Element::button("取消")
+                                .danger()
+                                .on_click(|ctx| ctx.request_close()),
+                        ),
+                ),
         )
 }
 
@@ -3028,7 +3201,7 @@ struct CodeHit {
     ei: u32,
     /// 这张词库在方案里是否启用——词库名前面那个绿点 / 灰点按它上色。
     enabled: bool,
-    /// 是靠编码命中、词条命中，还是两边都撞上了。列表里有专门一列显示。
+    /// 是靠编码命中、词条命中，还是两边都撞上了。列表里高亮对应单元格显示。
     why: HitWhy,
 }
 
@@ -3038,16 +3211,6 @@ enum HitWhy {
     Code,
     Text,
     Both,
-}
-
-impl HitWhy {
-    fn label(self) -> &'static str {
-        match self {
-            HitWhy::Code => "编码",
-            HitWhy::Text => "词条",
-            HitWhy::Both => "两者",
-        }
-    }
 }
 
 impl CodeHit {
@@ -3211,12 +3374,63 @@ fn commit_add(
     apply_add(st, spot, &code, &text, weight)
 }
 
-/// 加词窗口：宽 500；高 536 = 36px 标题栏 + 正文 + 5 行列表 + 紧贴列表的底部按钮。
+/// 全局主题：悬停提示立即弹出，不做默认 500ms 等待。
+fn app_theme(dark: bool) -> Theme {
+    let mut theme = if dark { Theme::dark() } else { Theme::default() };
+    theme.tooltip.delay_ms = Some(0);
+    theme
+}
+
+/// 加词窗口：宽 500，高度由 `add_height()` 按内容累加（列表固定 5 行）。
 const ADD_W: i32 = 500;
-const ADD_H: i32 = 536;
+const ADD_PAD: i32 = 18;
+/// 底部内边距单独收小：按钮行下方不留一大块空白（上/左/右仍是 ADD_PAD）。
+const ADD_BOTTOM_PAD: i32 = 6;
+const ADD_SPACING: i32 = 10;
+const ADD_TITLE_H: i32 = 36; // popup_title_bar 自绘标题栏
+const ADD_FIELD_H: i32 = 30; // 编码 / 词条 / 下拉 / 按钮行
+/// 「目标词库、分类」行的标签与控件间距：两字标签也按这个间距，不再被 60px 标签撑开。
+const ADD_FIELD_GAP: i32 = 8;
+/// 词条 / 编码输入框同宽；权重输入框单独定宽。
+const ADD_INPUT_W: i32 = 190;
+const ADD_WEIGHT_W: i32 = 148;
+const ADD_FILL_BTN_W: i32 = 64;
+/// 填入按钮至少占原「自动编码显示框 + 间距 + 按钮」的总宽，右端位置保持不变。
+const ADD_FILL_BTN_MIN_W: i32 = ADD_WEIGHT_W + ADD_FIELD_GAP + ADD_FILL_BTN_W;
 /// 现有词条列表高度：约能完整看到 5 行（表头约 20 + 5×31）。
 /// 用固定值而不是 `flex`：列表变高时不能把底部按钮挤出去。
 const ADD_LIST_H: i32 = 175;
+
+/// 填入编码按钮的文案：有候选编码时把编码显示在冒号后，没有时只保留动作名。
+fn auto_fill_caption(code: Option<String>) -> String {
+    match code {
+        Some(code) => format!("填入编码：{code}"),
+        None => String::from("填入编码"),
+    }
+}
+
+/// 加词窗口高度：按内容累加，不写死。
+/// 顶层 = 自绘标题栏 + 内层 col(padding 18 / spacing 10, weight 1.0)；
+/// 内层 7 个子项：编码权重 / 词条 / 双下拉 / 分隔线 /
+/// 列表标题 / 固定高列表 / 底部按钮，共 6 个间距。
+/// 无 weight 列的警示符号叠在权重输入框内，不额外占一行高。
+fn add_height() -> i32 {
+    let line = |size: f32| (size * 1.45).ceil() as i32;
+    ADD_TITLE_H
+        + ADD_PAD + ADD_BOTTOM_PAD
+        + ADD_FIELD_H // 编码 / 权重
+        + ADD_FIELD_H // 词条
+        + ADD_FIELD_H // 双下拉行
+        + 1 // divider
+        + line(11.5) // 列表标题 + 命中条数
+        + ADD_LIST_H
+        + ADD_FIELD_H // 底部按钮行
+        + 6 * ADD_SPACING
+        + 4 // 行高随字体 / 主题浮动，留一点余量
+}
+/// 下拉框最小宽：两个下拉同一行，各占一半内容区（加词窗 464/2≈232），
+/// 取 160 留出 label 与间距后不会挤压；长选项仍由 WindUI 自动加宽。
+const DROPDOWN_MIN_W: i32 = 160;
 
 /// 「加词」窗口的入参。
 struct AddInit {
@@ -3239,13 +3453,57 @@ fn add_init(st: &Store) -> Option<AddInit> {
     Some(AddInit { list, sorts, def })
 }
 
+/// 从已加载词库里建「单字 → 编码列表」索引；注释行不参与自动编码。
+fn build_char_codes(st: &Store) -> HashMap<char, Vec<Vec<char>>> {
+    let mut map: HashMap<char, Vec<Vec<char>>> = HashMap::new();
+    let Some(schema) = st.schema.borrow().clone() else {
+        return map;
+    };
+    let cache = st.cache.borrow();
+    for d in &schema.dicts {
+        let Some(content) = cache.get(&d.key) else {
+            continue;
+        };
+        for e in &content.entries {
+            if e.commented || e.code.is_empty() {
+                continue;
+            }
+            let mut chars = e.text.chars();
+            let Some(ch) = chars.next() else {
+                continue;
+            };
+            if chars.next().is_some() {
+                continue;
+            }
+            let code: Vec<char> = e.code.chars().collect();
+            let codes = map.entry(ch).or_default();
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+    }
+    map
+}
+
+/// 加词窗口用的词组编码器：规则来自当前 `[encoder]`，单字码来自已加载词库。
+fn build_encoder(st: &Store) -> Rc<encoder::Encoder> {
+    let config = st
+        .schema
+        .borrow()
+        .as_ref()
+        .map(|s| s.encoder.clone())
+        .unwrap_or_default();
+    Rc::new(encoder::Encoder::new(config, build_char_codes(st)))
+}
+
 fn open_add_dialog(ctx: &mut EventCtx, st: Rc<Store>, ui: Ui) {
     let Some(init) = add_init(&st) else {
         fail(ctx, &ui, String::from("方案里没有可写入的词库"));
         return;
     };
     ctx.open_window(
-        Window::new(String::from("加词"), ADD_W, ADD_H)
+        Window::new(String::from("加词"), ADD_W, add_height())
+            .single(ADD_WINDOW_KEY)
             .modal(true)
             .resizable(false)
             .centered(true)
@@ -3256,9 +3514,41 @@ fn open_add_dialog(ctx: &mut EventCtx, st: Rc<Store>, ui: Ui) {
     );
 }
 
-/// 加词窗口的标题栏：和主窗口同一套高度 / 配色 / 窗口按钮，
-/// 标题后面直接写明写回会先备份 .bak（底部不再重复这句）。
-fn add_title_bar() -> Element {
+/// 当前方案的文件名（带 .schema.toml 后缀），用于加词窗标题栏显示「正在操作哪个文件」。
+/// 载入失败时 `loaded_path` 为空，退回两栏拼出的路径再取文件名。
+fn loaded_file_name(ui: &Ui) -> String {
+    let raw = ui.loaded_path.get();
+    let path = if raw.trim().is_empty() {
+        schema_full_path(ui)
+    } else {
+        raw
+    };
+    Path::new(&path)
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path)
+}
+
+/// 加词窗口标题文字：方案名（文件里的 name 字段）+ 方案文件名。
+/// 主窗口概览行取的是同一份 `st.schema.name`，这里共用，保证两处一致。
+fn add_title_text(st: &Rc<Store>) -> String {
+    let schema = st.schema.borrow();
+    let name = schema
+        .as_ref()
+        .map(|s| s.name.trim().to_string())
+        .unwrap_or_default();
+    let file = schema.as_ref().map(|s| s.file_name()).unwrap_or_default();
+    match (name.is_empty(), file.is_empty()) {
+        (false, false) => format!("{}  {}", name, file),
+        (false, true) => name,
+        (true, false) => file,
+        (true, true) => String::new(),
+    }
+}
+
+/// 弹窗自绘标题栏：和主窗口同一套高度 / 配色 / 窗口按钮，
+/// 左侧主标题 + 副标题，右侧最小化 / 最大化 / 关闭。加词窗与修改词条窗共用。
+fn popup_title_bar(main: &str, sub: String) -> Element {
     Element::row()
         .width_match()
         .height(36)
@@ -3270,17 +3560,18 @@ fn add_title_bar() -> Element {
         .border_edges(Edges::BOTTOM)
         .window_drag()
         .child(
-            Element::label("加词")
+            Element::label(main)
                 .font_size(12.5)
                 .font_weight(600)
-                .fg_role(Role::Text)
+                .fg_role(Role::TextSubtle)
                 .max_lines(1),
         )
         .child(
-            Element::label("写入前会把目标文件备份为 .bak。")
-                .font_size(10.5)
-                .fg_role(Role::TextSubtle)
-                .max_lines(1),
+            Element::label(sub)
+                .font_size(12.5)
+                .fg_role(Role::Text)
+                .max_lines(1)
+                .truncate(Truncate::End),
         )
         .child(Element::flex_spacer())
         .child(
@@ -3295,6 +3586,10 @@ fn add_title_bar() -> Element {
 }
 
 fn add_body(st: Rc<Store>, ui: Ui, init: AddInit) -> Element {
+    let mut file_name = add_title_text(&st);
+    if file_name.is_empty() {
+        file_name = loaded_file_name(&ui);
+    }
     let AddInit { list, sorts, def } = init;
     let names: Vec<String> = list.iter().map(|(_, n)| n.clone()).collect();
     let dict_sel = signal(def);
@@ -3304,6 +3599,17 @@ fn add_body(st: Rc<Store>, ui: Ui, init: AddInit) -> Element {
     let weight = signal(String::new());
     // 左下角勾选框与所有确认窗共用 Ui 上的同一份状态：在哪边勾都同步。
     let restart_after = ui.restart_after;
+
+    // 词组自动编码：规则来自当前方案 [encoder]，单字码来自已加载词库。
+    let encoder = build_encoder(&st);
+    let auto_button_text = {
+        let enc = encoder.clone();
+        text.map(move |t| auto_fill_caption(enc.primary(t)))
+    };
+    let auto_ready = {
+        let enc = encoder.clone();
+        text.map(move |t| enc.primary(t).is_some())
+    };
 
     // 分类选项跟着目标词库走：选项 0 恒为「（无分类）」。
     let sorts_opt = sorts.clone();
@@ -3315,16 +3621,16 @@ fn add_body(st: Rc<Store>, ui: Ui, init: AddInit) -> Element {
         v
     });
 
-    // 目标词库没有 weight 列时给一句提示（权重框照样能打字，但不会写进文件）。
-    let no_weight = {
+    // 目标词库没有 weight 列：权重框描红边 + 右侧警示符号共用这一判定。
+    let no_weight: Rc<dyn Fn() -> bool> = {
         let st_w = st.clone();
         let list_w = list.clone();
-        move || {
+        Rc::new(move || {
             let Some((d, _)) = list_w.get(dict_sel.get()) else {
                 return false;
             };
             !has_weight_col(&st_w, *d)
-        }
+        })
     };
     // 现有词条：编码一变就重扫；词条框是普通 Signal，没有 on_change，
     // 所以在它的 on_commit/on_submit 里把 code 原值重设一次，逼这条派生信号跟着重算。
@@ -3383,6 +3689,21 @@ fn add_body(st: Rc<Store>, ui: Ui, init: AddInit) -> Element {
     fn cell_tip(s: String, w: f32, size: f32, muted: bool) -> Element {
         let tip = s.clone();
         cell(s, w, size, muted).tooltip(tip)
+    }
+
+    /// 编码 / 词条格：这一格若是命中原因（编码命中 / 词条命中 / 两者），
+    /// 就用固定蓝色 #2563EB 作底色高亮，取代原来的「命中」列。字体保持普通数据格的颜色。
+    fn hit_cell(s: String, w: f32, size: f32, hit: bool) -> Element {
+        let tip = s.clone();
+        let e = cell(s, w, size, false);
+        if hit {
+            e.bg(Color::hex(0x2563EB))
+                .corner(3.0)
+                .padding_edges(Insets::new(4, 0, 4, 0))
+        } else {
+            e
+        }
+        .tooltip(tip)
     }
 
     /// 「词条来源」那一列：前面一个 6px 的圆点，绿 = 该词库启用、灰 = 未启用。
@@ -3462,6 +3783,9 @@ fn add_body(st: Rc<Store>, ui: Ui, init: AddInit) -> Element {
                         if restart_after_run.get() {
                             restart_service_click(ctx, &run_st, &run_ui);
                         }
+                        // done 关闭的是确认窗；再把加词窗也关掉（edit 单开时就是主窗）。
+                        // 写失败 / 点取消都不会走到这里，加词窗保留，方便继续输入。
+                        ctx.close_window(ADD_WINDOW_KEY);
                     }
                     Err(e) => fail(ctx, &run_ui, e),
                 }
@@ -3477,7 +3801,11 @@ fn add_body(st: Rc<Store>, ui: Ui, init: AddInit) -> Element {
                 run,
             );
         };
-        let mut b = Element::button(btn_label).on_click(make);
+        let tip = match order {
+            edit::Order::Sorted => "插入：按「编码升序 → 权重降序」放到位",
+            edit::Order::Append => "追加：加到该分类的最下面",
+        };
+        let mut b = Element::button(btn_label).on_click(make).tooltip(tip);
         if !primary {
             b = b.neutral().outline();
         }
@@ -3487,40 +3815,29 @@ fn add_body(st: Rc<Store>, ui: Ui, init: AddInit) -> Element {
     Element::col()
         .fill()
         .bg_role(Role::Bg)
-        .child(add_title_bar())
+        .child(popup_title_bar("加词", file_name))
         .child(
             Element::col()
                 .width_match()
                 .weight(1.0)
-                .padding(18)
-                .spacing(10)
-                .child(
-                    Element::label("插入：按「编码升序 → 权重降序」放到位；追加：加到该分类的最下面。")
-                        .font_size(11.0)
-                        .fg_role(Role::TextMuted)
-                        .max_lines(2)
-                        .width_match(),
-                )
-                .child(Element::divider())
-                // 编码 / 权重同行：左右两端都对齐下面三行（field_row 的 60 标签 + 10 间距）。
-                // 60+10+190+10+36+10+148 = 464 = 500 - 2×18 内边距。
+                .padding_edges(Insets::new(
+                    ADD_PAD,
+                    ADD_PAD,
+                    ADD_PAD,
+                    ADD_BOTTOM_PAD,
+                ))
+                .spacing(ADD_SPACING)
+                // 编码 / 权重同行：两字标签用自然宽度，间距与下方「目标词库、分类」一致。
                 .child(
                     Element::row()
                         .width_match()
                         .cross(Align::Center)
-                        .spacing(10)
-                        .child(
-                            Element::label("编码")
-                                .font_size(12.0)
-                                .fg_role(Role::TextMuted)
-                                .max_lines(1)
-                                .width(60),
-                        )
+                        .spacing(ADD_FIELD_GAP)
+                        .child(short_field_label("编码"))
                         .child(
                             Element::text_input(code, "例如 wqvb")
-                                .height(30)
-                                .width(190)
-                                .autofocus(),
+                                .height(ADD_FIELD_H)
+                                .width(ADD_INPUT_W),
                         )
                         .child(
                             Element::label("权重")
@@ -3530,43 +3847,100 @@ fn add_body(st: Rc<Store>, ui: Ui, init: AddInit) -> Element {
                                 .width(36),
                         )
                         .child(
-                            Element::text_input(weight, "整数，可留空")
-                                .numeric()
-                                .height(30)
-                                .width(148),
+                            Element::stack()
+                                .width(ADD_WEIGHT_W)
+                                .height(ADD_FIELD_H)
+                                .child(
+                                    Element::text_input(weight, "整数，可留空")
+                                        .numeric()
+                                        .height(ADD_FIELD_H)
+                                        .width_match(),
+                                )
+                                // 无 weight 列时叠一层红色描边；leaf 不吞指针事件，
+                                // 不会挡住下面输入框的点击。完整原因在符号的悬停提示里。
+                                .child({
+                                    let f = no_weight.clone();
+                                    Element::leaf()
+                                        .fill()
+                                        .corner(6.0)
+                                        .border(Color::hex(0xE04040), 2)
+                                        .visible_when(move || f())
+                                }),
+                        )
+                        // 目标词库无 weight 列时，在输入框右侧放一个警示符号；
+                        // 完整原因放进悬停提示（延迟已设为 0，即刻显示）。
+                        .child(
+                            Element::label("⚠")
+                                .font_size(17.0)
+                                .fg_role(Role::Warning)
+                                .visible_when({
+                                    let f = no_weight.clone();
+                                    move || f()
+                                })
+                                .tooltip("目标词库没有 weight 列，权重不会写进文件"),
                         ),
                 )
-                .child(field_row(
-                    "词条",
-                    Element::text_input(text, "词条文字")
-                        .height(30)
-                        .width_match()
-                        // text_input 没有 on_change：回车 / 失焦时把 code 原值重写一次，
-                        // 逼「编码或词条」那份派生列表跟着重算。
-                        .on_commit({
-                            let c = code;
-                            move |_| c.set(c.get())
-                        })
-                        .on_submit({
-                            let c = code;
-                            move |_| c.set(c.get())
-                        }),
-                ))
+                // 词条同行右边显示自动编码，并按一下填回编码框。
                 .child(
-                    Element::label("目标词库没有 weight 列：权重不会写进文件。")
-                        .font_size(10.5)
-                        .fg_role(Role::TextSubtle)
-                        .max_lines(1)
-                        .visible_when(no_weight),
-                )
-                .child(field_row(
-                    "目标词库",
-                    Element::dropdown(names, dict_sel).width_match().height(30),
-                ))
-                .child(field_row(
-                    "库内分类",
-                    Element::dropdown_signal(sort_opts, sort_sel)
+                    Element::row()
                         .width_match()
+                        .cross(Align::Center)
+                        .spacing(ADD_FIELD_GAP)
+                        .child(short_field_label("词条"))
+                        .child(
+                            Element::text_input(text, "词条文字")
+                                .height(ADD_FIELD_H)
+                                .width(ADD_INPUT_W)
+                                .autofocus()
+                                // text_input 没有 on_change：回车 / 失焦时把 code 原值重写一次，
+                                // 逼「编码或词条」那份派生列表跟着重算。
+                                .on_commit({
+                                    let c = code;
+                                    move |_| c.set(c.get())
+                                })
+                                .on_submit({
+                                    let c = code;
+                                    move |_| c.set(c.get())
+                                }),
+                        )
+                        .child(
+                            // WindUI 的 button 固定居中文字；用可点击容器复刻描边按钮，
+                            // 让动态文案在固定宽度里左对齐。
+                            Element::row()
+                                .cross(Align::Center)
+                                .height(ADD_FIELD_H)
+                                .min_width(ADD_FILL_BTN_MIN_W)
+                                .padding_xy(10, 0)
+                                .corner(4.0)
+                                .border_role(Role::TextMuted, 1)
+                                .enabled_signal(auto_ready)
+                                .clickable()
+                                .child(
+                                    Element::label_signal(auto_button_text)
+                                        .font_size(14.0)
+                                        .fg_role(Role::TextMuted)
+                                        .width_match()
+                                        .text_align(Align::Start)
+                                        .max_lines(1)
+                                        .truncate(Truncate::End),
+                                )
+                                .on_click({
+                                    let enc = encoder;
+                                    move |ctx| {
+                                        if let Some(c) = enc.primary(&text.get()) {
+                                            code.set(c);
+                                            ctx.toast_ok("已填入自动编码");
+                                        }
+                                    }
+                                }),
+                        ),
+                )
+                .child(dropdown_pair_row(
+                    Element::dropdown(names, dict_sel)
+                        .min_width(DROPDOWN_MIN_W)
+                        .height(30),
+                    Element::dropdown_signal(sort_opts, sort_sel)
+                        .min_width(DROPDOWN_MIN_W)
                         .height(30),
                 ))
                 .child(Element::divider())
@@ -3608,10 +3982,9 @@ fn add_body(st: Rc<Store>, ui: Ui, init: AddInit) -> Element {
                                 .spacing(6)
                                 .padding_edges(Insets::new(10, 5, 10, 5))
                                 .bg_role(Role::SurfaceAlt)
-                                .child(cell(String::from("编码"), 0.6, 12.5, true))
-                                .child(cell(String::from("词条"), 1.2, 12.5, true))
+                                .child(cell(String::from("编码"), 0.7, 12.5, true))
+                                .child(cell(String::from("词条"), 1.4, 12.5, true))
                                 .child(cell(String::from("权重"), 0.4, 12.5, true))
-                                .child(cell(String::from("命中"), 0.5, 12.5, true))
                                 .child(cell(String::from("词条来源"), 1.0, 12.5, true)),
                         )
                         .child(Element::divider())
@@ -3627,7 +4000,12 @@ fn add_body(st: Rc<Store>, ui: Ui, init: AddInit) -> Element {
                                     // 来源那格要先建：`h` 的字段接下来会被逐个移进 label。
                                     let src = source_cell(&h, 13.5);
                                     let key = h.key();
-                                    let why = h.why.label().to_string();
+                                    // 命中原因改为高亮对应单元格（编码 / 词条 / 两者都亮）。
+                                    let why = h.why;
+                                    let hit_code =
+                                        matches!(why, HitWhy::Code | HitWhy::Both);
+                                    let hit_text =
+                                        matches!(why, HitWhy::Text | HitWhy::Both);
                                     // 左键点中的行用强调色淡底高亮；再点别的行就换过去。
                                     let (bg_sel, click_sel, click_key) =
                                         (hit_sel, hit_sel, key.clone());
@@ -3649,10 +4027,9 @@ fn add_body(st: Rc<Store>, ui: Ui, init: AddInit) -> Element {
                                         })
                                         .clickable()
                                         .cursor(CursorShape::Hand)
-                                        .child(cell_tip(h.code, 0.6, 13.5, false))
-                                        .child(cell_tip(h.text, 1.2, 13.5, false))
+                                        .child(hit_cell(h.code, 0.7, 13.5, hit_code))
+                                        .child(hit_cell(h.text, 1.4, 13.5, hit_text))
                                         .child(cell_tip(h.weight, 0.4, 13.5, true))
-                                        .child(cell_tip(why, 0.5, 13.5, true))
                                         .child(src)
                                         .on_click(move |_| {
                                             click_sel.set(Some(click_key.clone()))
@@ -3678,25 +4055,49 @@ fn add_body(st: Rc<Store>, ui: Ui, init: AddInit) -> Element {
                                 .height(30),
                         )
                         .child(Element::flex_spacer())
+                        .child(put("插入", edit::Order::Sorted, true))
+                        .child(put("追加", edit::Order::Append, false))
                         .child(
                             Element::button("取消")
-                                .neutral()
-                                .outline()
+                                .danger()
                                 .on_click(|ctx| ctx.request_close()),
-                        )
-                        .child(put("追加", edit::Order::Append, false))
-                        .child(put("插入", edit::Order::Sorted, true)),
+                        ),
                 ),
         )
 }
 
-// —— 加词窗口的重码行：右键注释 / 删除 ——
+// —— 加词窗口的重码行：右键修改 / 移动 / 复制 / 注释 / 删除 ——
 
 /// 重码列表里某一行（`h` 已定位到词库 + 条目）的右键菜单。
 fn hit_menu(st: &Rc<Store>, ui: &Ui, h: &CodeHit, code: Signal<String>) -> Vec<MenuItem> {
     // 定位不到具体条目时不给改文件的入口（宁可什么都不给，也别改错行）。
     let Some(t) = info_of(st, h.dict, h.ei) else {
         return Vec::new();
+    };
+    // 最上面先给「修改…」：和主窗口词条右键是同一个编辑窗 / 同一套写回逻辑。
+    let edit = {
+        let (st, ui, t) = (st.clone(), ui.clone(), t.clone());
+        MenuItem::run(
+            "修改…",
+            move |ctx| open_edit_dialog(ctx, st.clone(), ui.clone(), t.clone()),
+            false,
+        )
+    };
+    let move_to = {
+        let (st, ui, t) = (st.clone(), ui.clone(), t.clone());
+        MenuItem::run(
+            "移动到…",
+            move |ctx| open_place_dialog(ctx, st.clone(), ui.clone(), t.clone(), true),
+            false,
+        )
+    };
+    let copy_to = {
+        let (st, ui, t) = (st.clone(), ui.clone(), t.clone());
+        MenuItem::run(
+            "复制到…",
+            move |ctx| open_place_dialog(ctx, st.clone(), ui.clone(), t.clone(), false),
+            false,
+        )
     };
     let hide = {
         let (st, ui, t) = (st.clone(), ui.clone(), t.clone());
@@ -3715,7 +4116,16 @@ fn hit_menu(st: &Rc<Store>, ui: &Ui, h: &CodeHit, code: Signal<String>) -> Vec<M
         )
         .danger()
     };
-    vec![hide, MenuItem::separator(), del]
+    vec![
+        edit,
+        MenuItem::separator(),
+        move_to,
+        copy_to,
+        MenuItem::separator(),
+        hide,
+        MenuItem::separator(),
+        del,
+    ]
 }
 
 /// 重码行写完之后的收尾：刷新主窗口视图 / 左列计数，再逼重码列表重算一遍。
@@ -3839,6 +4249,57 @@ fn dict_sorts(st: &Store) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// 移动 / 复制窗尺寸：宽固定，高按内容算，不写死 360。
+const PLACE_W: i32 = 560;
+const PLACE_PAD: i32 = 18;
+/// 底部内边距单独收小，按钮行下方不留大块空白（上/左/右仍是 PLACE_PAD）。
+const PLACE_BOTTOM_PAD: i32 = 6;
+const PLACE_SPACING: i32 = 10;
+const PLACE_TITLE_H: i32 = 36; // popup_title_bar 自绘标题栏（和修改/加词窗同一套）
+const PLACE_FIELD_H: i32 = 30;
+const PLACE_BTN_H: i32 = 30;
+/// 最后一行说明到按钮行的小间距，让按钮往上贴近下拉框。
+const PLACE_TIP_GAP: i32 = 4;
+
+/// 按内容算移动 / 复制窗高度：标题 + 信息行 + 分隔线 + 两个下拉字段
+/// + 两行说明 + 小间距 + 按钮行 + 内边距 + 各项间距。说明行按字宽估算换行。
+fn place_height(moving: bool, sort: &str) -> i32 {
+    let avail = (PLACE_W - PLACE_PAD * 2) as f32;
+    let rows = |s: &str, size: f32| -> i32 {
+        let w: f32 = s
+            .chars()
+            .map(|c| if c.is_ascii() { size * 0.55 } else { size })
+            .sum();
+        ((w / avail).ceil() as i32).clamp(1, 2)
+    };
+    let tip1 = "追加：加到目标分类的最下面；插入：按「编码升序 → 权重降序」放到位。";
+    let tip2 = if moving {
+        "移动 = 复制到目标 + 从当前词库删掉这条。写入前会把两个文件都备份为 .bak。"
+    } else {
+        "复制 = 当前词库保留这一条，目标词库再加一条。写入前会把目标文件备份为 .bak。"
+    };
+    // 信息行可能带分类名，字多时占两行；这里按最坏情况估一次。
+    let info = format!("kwwl  ·  词库名  ·  {}", if sort.is_empty() { "无分类" } else { sort });
+    let info_h = (rows(&info, 11.0) as f32 * 11.0 * 1.45).ceil() as i32;
+    let tip_h = |s: &str| (rows(s, 11.0) as f32 * 11.0 * 1.45).ceil() as i32;
+    // 自绘标题栏 36px 独立在最外；内层 padding 18/6 + spacing 10，
+    // 内层顶层 4 项：信息 / 分隔线 / 1 行双下拉字段 / 说明组(2 行+按钮)，3 个间距。
+    // 说明组内部 tip1 / tip2 / 按钮之间各一个 TIP_GAP。与修改窗 edit_height 同构，
+    // 保证几个弹窗按钮下方的留白一致（不再像系统标题栏那样多留 30px）。
+    PLACE_TITLE_H
+        + PLACE_PAD + PLACE_BOTTOM_PAD
+        + info_h
+        + 1 // divider
+        + PLACE_FIELD_H
+        + tip_h(tip1)
+        + PLACE_TIP_GAP
+        + tip_h(tip2)
+        + PLACE_TIP_GAP
+        + PLACE_BTN_H
+        + 3 * PLACE_SPACING
+        + 4 // 行高浮动余量
+}
+
 fn open_place_dialog(ctx: &mut EventCtx, st: Rc<Store>, ui: Ui, t: TargetInfo, moving: bool) {
     let list = target_dicts(&st);
     if list.is_empty() {
@@ -3856,11 +4317,13 @@ fn open_place_dialog(ctx: &mut EventCtx, st: Rc<Store>, ui: Ui, t: TargetInfo, m
         .map(|i| i + 1)
         .unwrap_or(0);
     let title = if moving { "移动到词库" } else { "复制到词库" };
+    let h = place_height(moving, &t.sort);
     ctx.open_window(
-        Window::new(title, 560, 360)
+        Window::new(title, PLACE_W, h)
             .modal(true)
             .resizable(false)
             .centered(true)
+            .frameless(true)
             .content(move || {
                 place_body(
                     st,
@@ -3953,82 +4416,92 @@ fn place_body(st: Rc<Store>, ui: Ui, t: TargetInfo, init: PlaceInit) -> Element 
         b
     };
 
+    let title_sub = format!("{}  {}", t.dict_name, t.file_name);
     Element::col()
         .fill()
         .bg_role(Role::Bg)
-        .padding(18)
-        .spacing(10)
-        .child(
-            Element::label(if moving {
+        .child(popup_title_bar(
+            if moving {
                 "移动到词库"
             } else {
                 "复制到词库"
-            })
-            .font_size(15.0)
-            .font_weight(600)
-            .fg_role(Role::Text)
-            .max_lines(1),
-        )
-        .child(
-            Element::label(format!(
-                "{}  ·  {}  ·  {}",
-                t.brief(),
-                t.dict_name,
-                if t.sort.is_empty() {
-                    String::from("无分类")
-                } else {
-                    t.sort.clone()
-                }
-            ))
-            .font_size(11.0)
-            .fg_role(Role::TextMuted)
-            .max_lines(1)
-            .truncate(Truncate::End),
-        )
-        .child(Element::divider())
-        .child(field_row(
-            "目标词库",
-            Element::dropdown(names, dict_sel).width_match().height(30),
-        ))
-        .child(field_row(
-            "库内分类",
-            Element::dropdown_signal(sort_opts, sort_sel)
-                .width_match()
-                .height(30),
+            },
+            title_sub,
         ))
         .child(
-            Element::label("追加：加到目标分类的最下面；插入：按「编码升序 → 权重降序」放到位。")
-                .font_size(11.0)
-                .fg_role(Role::TextSubtle)
-                .max_lines(2)
-                .width_match(),
-        )
-        .child(
-            Element::label(if moving {
-                "移动 = 复制到目标 + 从当前词库删掉这条。写入前会把两个文件都备份为 .bak。"
-            } else {
-                "复制 = 当前词库保留这一条，目标词库再加一条。写入前会把目标文件备份为 .bak。"
-            })
-            .font_size(11.0)
-            .fg_role(Role::TextSubtle)
-            .max_lines(2)
-            .width_match(),
-        )
-        .child(Element::flex_spacer())
-        .child(
-            Element::row()
+            Element::col()
                 .width_match()
-                .cross(Align::Center)
-                .spacing(8)
-                .child(Element::flex_spacer())
+                .padding_edges(Insets::new(
+                    PLACE_PAD,
+                    PLACE_PAD,
+                    PLACE_PAD,
+                    PLACE_BOTTOM_PAD,
+                ))
+                .spacing(PLACE_SPACING)
                 .child(
-                    Element::button("取消")
-                        .neutral()
-                        .outline()
-                        .on_click(|ctx| ctx.request_close()),
+                    Element::label(format!(
+                        "{}  ·  {}  ·  {}",
+                        t.brief(),
+                        t.dict_name,
+                        if t.sort.is_empty() {
+                            String::from("无分类")
+                        } else {
+                            t.sort.clone()
+                        }
+                    ))
+                    .font_size(11.0)
+                    .fg_role(Role::TextMuted)
+                    .max_lines(1)
+                    .truncate(Truncate::End),
                 )
-                .child(btn("追加", false, false))
-                .child(btn("插入", true, true)),
+                .child(Element::divider())
+                .child(dropdown_pair_row(
+                    Element::dropdown(names, dict_sel)
+                        .min_width(DROPDOWN_MIN_W)
+                        .height(30),
+                    Element::dropdown_signal(sort_opts, sort_sel)
+                        .min_width(DROPDOWN_MIN_W)
+                        .height(30),
+                ))
+                .child(
+                    Element::col()
+                        .width_match()
+                        .spacing(PLACE_TIP_GAP)
+                        .child(
+                            Element::label(
+                                "追加：加到目标分类的最下面；插入：按「编码升序 → 权重降序」放到位。",
+                            )
+                            .font_size(11.0)
+                            .fg_role(Role::TextSubtle)
+                            .max_lines(2)
+                            .width_match(),
+                        )
+                        .child(
+                            Element::label(if moving {
+                                "移动 = 复制到目标 + 从当前词库删掉这条。写入前会把两个文件都备份为 .bak。"
+                            } else {
+                                "复制 = 当前词库保留这一条，目标词库再加一条。写入前会把目标文件备份为 .bak。"
+                            })
+                            .font_size(11.0)
+                            .fg_role(Role::TextSubtle)
+                            .max_lines(2)
+                            .width_match(),
+                        )
+                        .child(
+                            Element::row()
+                                .width_match()
+                                .cross(Align::Center)
+                                .spacing(8)
+                                .child(Element::flex_spacer())
+                                .child(btn("插入", true, true))
+                                .child(btn("追加", false, false))
+                                .child(
+                                    Element::button("取消")
+                                        .danger()
+                                        .on_click(|ctx| ctx.request_close()),
+                                ),
+                        ),
+                ),
         )
 }
 
@@ -4122,6 +4595,8 @@ fn confirm_hide(ctx: &mut EventCtx, st: Rc<Store>, ui: Ui, t: TargetInfo, on: bo
 /// 通用二次确认框：窄一点，备份提示放标题栏，正文只留「一句话 + 细节」。
 const CONFIRM_W: i32 = 380;
 const CONFIRM_PAD: i32 = 10;
+/// 底部内边距单独收小，按钮行下方不留大块空白（上/左/右仍是 CONFIRM_PAD）。
+const CONFIRM_BOTTOM_PAD: i32 = 6;
 const CONFIRM_SPACING: i32 = 9;
 const CONFIRM_TITLE_H: i32 = 36;
 const CONFIRM_BTN_H: i32 = 30;
@@ -4147,7 +4622,7 @@ fn confirm_height(head: &str, lines: &[String]) -> i32 {
         .sum();
     // 子元素 = head + N 行明细 + 底部按钮行，相邻间距共 N+1 个。
     CONFIRM_TITLE_H
-        + CONFIRM_PAD * 2
+        + CONFIRM_PAD + CONFIRM_BOTTOM_PAD
         + head_h
         + lines_h
         + (lines.len() as i32 + 1) * CONFIRM_SPACING
@@ -4232,7 +4707,12 @@ fn confirm_body(
     let mut inner = Element::col()
         .width_match()
         .weight(1.0)
-        .padding(CONFIRM_PAD)
+        .padding_edges(Insets::new(
+            CONFIRM_PAD,
+            CONFIRM_PAD,
+            CONFIRM_PAD,
+            CONFIRM_BOTTOM_PAD,
+        ))
         .spacing(CONFIRM_SPACING)
         .child(
             // 提示行用正文原来的小号灰字，不加粗；明细行反过来用大号正文字。
@@ -4275,13 +4755,12 @@ fn confirm_body(
                                 .tooltip("勾选后，写入成功会自动重启 WindInput 服务（与加词窗口同一开关）"),
                         )
                         .child(Element::flex_spacer())
+                        .child(ok)
                         .child(
                             Element::button("取消")
-                                .neutral()
-                                .outline()
+                                .danger()
                                 .on_click(|ctx| ctx.request_close()),
-                        )
-                        .child(ok),
+                        ),
                 ),
         )
 }
@@ -4497,6 +4976,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn auto_fill_caption_shows_primary_code() {
+        assert_eq!(auto_fill_caption(Some(String::from("abcd"))), "填入编码：abcd");
+        assert_eq!(auto_fill_caption(None), "填入编码");
+    }
+
+    #[test]
+    fn tooltip_delay_is_zero() {
+        assert_eq!(app_theme(false).tooltip.delay_ms(), 0);
+        assert_eq!(app_theme(true).tooltip.delay_ms(), 0);
+    }
+
+    #[test]
     fn list_toml_in_sorts_and_filters() {
         let dir = std::env::temp_dir().join(format!("wis_toml_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -4507,6 +4998,36 @@ mod tests {
         let got = list_toml_in(&dir);
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got[0].ends_with("a.TOML") && got[1].ends_with("b.toml"), "{got:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn active_schema_name_reads_wind_input_config() {
+        let root = std::env::temp_dir().join(format!("wis_active_{}", std::process::id()));
+        let ud = root.join("userdata");
+        std::fs::create_dir_all(&ud).unwrap();
+        std::fs::write(
+            ud.join("config.toml"),
+            "[schema]\nactive = \"ime_wubi86\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            active_schema_name(&root),
+            Some(String::from("ime_wubi86"))
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn default_schema_in_picks_first_file_of_program_folder() {
+        let dir = std::env::temp_dir().join(format!("wis_default_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b.schema.toml"), "").unwrap();
+        std::fs::write(dir.join("a.schema.toml"), "").unwrap();
+        let first = dir.join("a.schema.toml").display().to_string();
+        let folders = vec![dir.display().to_string(), String::from(r"X:\other\userdata\schemas")];
+        assert_eq!(default_schema_in(&folders), Some(first));
+        assert_eq!(default_schema_in(&[]), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -4536,9 +5057,72 @@ mod tests {
         std::fs::write(dir.join("b.toml"), "").unwrap();
         std::fs::write(dir.join("a.toml"), "").unwrap();
         std::fs::write(dir.join("c.yaml"), "").unwrap();
+        let fulls: Vec<String> = schema_file_pairs(&dir.display().to_string())
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect();
+        assert_eq!(fulls, ["a.toml", "b.toml"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn folder_opts_are_full_paths_for_checkmark() {
+        let ui = Ui::new();
+        let dir = r"X:\Program\WindInput\userdata\schemas";
+        ui.schema_dir.set(dir.to_string());
+        refresh_folder_candidates(&ui);
+        let opts = ui.dir_opts.get();
+        assert!(
+            opts.iter().any(|o| o == dir),
+            "当前路径应出现在 dir_opts 里才能打勾：dir={dir}, opts={opts:?}"
+        );
+        // combo 的勾要求 signal 文本严格等于选项文本。
+        assert!(
+            opts.iter().any(|o| o == &ui.schema_dir.get()),
+            "signal 必须与某个选项完全相同才会显示勾：signal={:?}, opts={opts:?}",
+            ui.schema_dir.get()
+        );
+    }
+
+    #[test]
+    fn slash_variant_dir_aligns_to_option_text() {
+        let ui = Ui::new();
+        // argv 传入的路径经 Path 处理后可能保留正斜杠，须对齐到反斜杠选项才能打勾。
+        ui.schema_dir.set(String::from("X:/Program/WindInput/userdata/schemas"));
+        refresh_folder_candidates(&ui);
+        let signal = ui.schema_dir.get();
+        let opts = ui.dir_opts.get();
+        assert!(
+            opts.iter().any(|o| o == &signal),
+            "正斜杠路径应对齐到某个反斜杠选项：signal={signal}, opts={opts:?}"
+        );
+    }
+
+    #[test]
+    fn strip_schema_suffix_removes_only_schema_toml() {
+        assert_eq!(strip_schema_suffix("ime_wubi86.schema.toml"), "ime_wubi86");
+        assert_eq!(strip_schema_suffix("IME.SCHEMA.TOML"), "IME");
+        assert_eq!(strip_schema_suffix("a.toml"), "a.toml"); // 非 .schema.toml 不动
+        assert_eq!(strip_schema_suffix("plain"), "plain");
+    }
+
+    #[test]
+    fn schema_file_pairs_keep_short_and_full_in_sync() {
+        let dir = std::env::temp_dir().join(format!("wis_pairs_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ime_wubi86.schema.toml"), "").unwrap();
+        std::fs::write(dir.join("english.schema.toml"), "").unwrap();
+        let pairs = schema_file_pairs(&dir.display().to_string());
+        // 短名不含后缀；短名与完整名一一对应；排序后 english 在 wubi 前。
         assert_eq!(
-            schema_file_names(&dir.display().to_string()),
-            ["a.toml", "b.toml"]
+            pairs,
+            vec![
+                (String::from("english"), String::from("english.schema.toml")),
+                (
+                    String::from("ime_wubi86"),
+                    String::from("ime_wubi86.schema.toml")
+                ),
+            ]
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -4546,20 +5130,11 @@ mod tests {
     #[test]
     fn resolve_folder_maps_short_label_back_to_full_path() {
         let ui = Ui::new();
-        ui.dir_opts.set(vec![
-            String::from("当前：test_schemas"),
-            String::from("程序自带：data\\schemas"),
-            String::from("用户配置：userdata\\schemas"),
-        ]);
-        ui.dir_paths.set(vec![
-            String::from(r"D:\work\test_schemas"),
-            String::from(r"X:\Program\WindInput\data\schemas"),
-            String::from(r"X:\Program\WindInput\userdata\schemas"),
-        ]);
-        assert_eq!(
-            resolve_folder(&ui, "用户配置：userdata\\schemas"),
-            r"X:\Program\WindInput\userdata\schemas"
-        );
+        let full = r"X:\Program\WindInput\userdata\schemas";
+        ui.dir_opts.set(vec![full.to_string()]);
+        ui.dir_paths.set(vec![full.to_string()]);
+        // 选项文本与真实路径相同 → 既映射得到，也是 combo 打勾的前提。
+        assert_eq!(resolve_folder(&ui, full), full);
         assert_eq!(resolve_folder(&ui, r"Y:\typed\folder"), r"Y:\typed\folder");
     }
 
@@ -4591,6 +5166,7 @@ mod tests {
         ui.schema_dir.set(d1.display().to_string());
         ui.schema_file.set(String::from("first.toml"));
         apply_folder(None, &st, &ui, &d2.display().to_string());
+        // 非 .schema.toml 的文件名不去后缀，保持原样。
         assert_eq!(ui.schema_file.get(), "other.toml");
         assert!(ui.loaded_path.get().ends_with("other.toml"), "{}", ui.loaded_path.get());
         std::fs::remove_dir_all(&base).unwrap();
@@ -4600,7 +5176,13 @@ mod tests {
     fn schema_full_path_joins_two_fields() {
         let ui = Ui::new();
         ui.schema_dir.set(String::from(r"X:\s\data\schemas"));
-        ui.schema_file.set(String::from("ime_pinyin.schema.toml"));
+        ui.schema_file.set(String::from("ime_pinyin"));
+        ui.schema_opts
+            .set(vec![String::from("ime_pinyin"), String::from("wubi")]);
+        ui.schema_paths.set(vec![
+            String::from("ime_pinyin.schema.toml"),
+            String::from("wubi.schema.toml"),
+        ]);
         assert_eq!(
             schema_full_path(&ui),
             r"X:\s\data\schemas\ime_pinyin.schema.toml"
@@ -4627,12 +5209,57 @@ mod tests {
             ],
         );
         // 再矮也容得下标题栏 + 上下内边距 + 底部按钮行。
-        assert!(short >= CONFIRM_TITLE_H + CONFIRM_PAD * 2 + CONFIRM_BTN_H);
+        assert!(short >= CONFIRM_TITLE_H + CONFIRM_PAD + CONFIRM_BOTTOM_PAD + CONFIRM_BTN_H);
         assert!(three > short);
         // 带长句换行的注释确认框不能比加词确认框还矮，否则按钮会压到文字上。
         assert!(long >= three, "long={long} three={three}");
         // max_lines(2) 封顶，别把窗口撑得没边。
         assert!(long < 320, "{long}");
+    }
+
+    #[test]
+    fn edit_height_fits_content_and_grows_with_long_lines() {
+        let t = TargetInfo {
+            dict: 0,
+            dict_name: String::from("wubi86"),
+            file_name: String::from("wubi86_General_Level1.dict.yaml"),
+            code: String::from("a"),
+            text: String::from("工"),
+            weight: Some(180),
+            sort: String::new(),
+            commented: false,
+            has_weight: true,
+            line: 15,
+        };
+        let normal = edit_height(&t);
+        // 至少容得下标题栏 + 上下内边距 + 三个字段 + 按钮行。
+        assert!(normal >= EDIT_TITLE_H + EDIT_PAD + EDIT_BOTTOM_PAD + EDIT_FIELD_H * 3 + EDIT_BTN_H);
+        // 分类名很长时信息行可能换行，高度不应比短信息行还小。
+        let mut with_sort = t.clone();
+        with_sort.sort = String::from("一级简码与二级简码合并分类超长名字示例");
+        assert!(edit_height(&with_sort) >= normal);
+        // 别把窗口撑得没边。
+        assert!(normal < 360, "{normal}");
+    }
+
+    #[test]
+    fn place_height_fits_content_and_is_reasonable() {
+        let h = place_height(false, "");
+        // 至少容得下自绘标题栏 + 内边距 + 一行双下拉字段 + 按钮行。
+        assert!(h >= PLACE_TITLE_H + PLACE_PAD + PLACE_BOTTOM_PAD + PLACE_FIELD_H + PLACE_BTN_H);
+        // 带分类名/长文案也不该比不带时矮。
+        assert!(place_height(false, "一级简码与二级简码合并分类超长名字示例") >= h);
+        assert!(place_height(true, "") >= h);
+        assert!(h < 400, "{h}");
+    }
+
+    #[test]
+    fn add_height_fits_content_and_is_not_too_tall() {
+        let h = add_height();
+        // 至少容得下标题 + 内边距 + 四个字段行 + 固定列表 + 按钮行。
+        assert!(h >= ADD_TITLE_H + ADD_PAD + ADD_BOTTOM_PAD + ADD_FIELD_H * 4 + ADD_LIST_H);
+        // 合并下拉为一行后不该再有原来写死 536 那么高的空白。
+        assert!(h < 520, "{h}");
     }
 
     #[test]

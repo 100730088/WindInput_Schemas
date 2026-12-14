@@ -1,0 +1,31 @@
+[package]
+name = "windinput_schemas"
+version = "0.1.0"
+edition = "2021"
+description = "WindInput 方案（*.schema.toml）与词库浏览 / 检索工具"
+license = "MIT"
+
+[[bin]]
+name = "WindInput_Schemas"
+path = "src/main.rs"
+
+[dependencies]
+# egui / eframe：即时模式 GUI，只用 glow(OpenGL) 后端。
+# 0.38 默认 features 含整套 wgpu 图形栈(体积主因)，这里关掉默认项，
+# 仅保留 glow 后端 + 剪贴板(copy_text) + 默认字体 + winit 窗口默认能力。
+eframe = { version = "0.38.0", default-features = false, features = [
+    "glow",
+    "clipboard",
+    "default_fonts",
+] }
+rfd = "0.15"
+# 只要解析成 Value，不写 TOML；display 那套 toml_writer 用不上。
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+# GUI 程序不需要 unwind：panic 直接退出，省掉整套展开表。
+panic = "abort"
