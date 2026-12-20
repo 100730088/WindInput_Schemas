@@ -1,8 +1,9 @@
 # 构建产物
 /target/
 
-# 截图等验证产物
+# 开发期过程产物：改动快照、早期 egui 原型、截图等验证产物
 /artifacts/
 
 # 本地交付 exe（发布到 GitHub Releases，不进仓库）
 /dist/
+/Releases/

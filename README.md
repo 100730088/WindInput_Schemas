@@ -14,6 +14,7 @@
   命令行传入的方案路径会自动拆成文件夹 + 文件名填进两栏；「重新加载」会刷新候选。
 - 左侧词库树：聚合 / 全部注释词条 / 已启用 / 未启用，带条目计数与绿点在线状态。
 - 精确匹配 / 模糊匹配搜索词条或编码；支持「重复编码」「重复词条」「显示注释词条」筛选。
+- 「检查词组编码」按方案 `[encoder]` 规则核对所有已启用词条的编码，默认只看错误；词组只用单字的全码取码（一级 / 二级简码不参与），错误行右键「修正」会复用修改窗口并预填建议编码，也可展开全部、复制清单、点「刷新」重新检查。规则未覆盖的词条按跳过处理。
 - 详情表列：编码 / 词条 / 权重 / 词库分档 / 词条来源 / 库内分类；重码行淡黄提示。
 - 单元格文字被截断时，**鼠标悬停即可浮出完整内容**。
 - 双击行复制词条；右键菜单：
@@ -72,6 +73,29 @@ $CC("📥快捷加词",proc.run("${USER_DATA}\Tools\WindInput_Schemas.exe", "${U
 cargo build --release
 ```
 
-产物在 `target/release/WindInput_Schemas.exe`；`dist/` 下是已构建好的发布副本。
+产物在 `target/release/WindInput_Schemas.exe`；`dist/` 下是已构建好的发布副本，`Releases/` 是整个目录拷走即可运行的发布单元（本项目 exe 自包含，无需额外配置或数据文件）。
 
 依赖：Rust（edition 2021）、windui 0.39、toml 1。仅支持 Windows。
+
+## 目录结构
+
+```
+WindInput_Schemas/
+├─ Releases/               # 发布单元：整个目录拷走即可运行
+│  └─ WindInput_Schemas.exe
+├─ src/                    # 正式源码
+│  ├─ main.rs              # 界面、交互、命令入口
+│  ├─ model.rs             # 方案 / 词库解析
+│  ├─ detail_table.rs      # 明细表
+│  ├─ edit.rs              # 词库写回
+│  └─ encoder.rs           # 清风 / Rime 编码器
+├─ dist/                   # 已构建好的发布副本（不进仓库）
+│  └─ WindInput_Schemas.exe
+├─ artifacts/              # 开发期过程产物（不进仓库）
+│  ├─ egui_backup/         # 早期 egui 原型（含其 exe，已由正式版取代）
+│  └─ main_before_*.rs     # 历次改动前的 main.rs 快照
+├─ Cargo.toml / Cargo.lock
+└─ README.md / .gitignore
+```
+
+正式仓库只跟踪 `src/` 与构建 / 说明文件；`target/`、`dist/`、`artifacts/` 都是本地产物。

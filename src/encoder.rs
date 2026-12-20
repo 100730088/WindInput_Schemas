@@ -122,15 +122,26 @@ impl Encoder {
 
         // 先给每个字取它的整条编码组合，再做笛卡尔积。不能先把「第 1 码 / 第 2 码」
         // 拆开独立取候选，否则一个字的两套编码会被混着拼（cd + xy → cy / xd）。
+        // 词组只用该字的**全码**：一级 / 二级简码（如「以」的 c）只是单字快捷输入，
+        // 不参与按字取码（全码 nywy 才提供词组首码 n）。单字条目仍保留全部编码。
         let mut options: Vec<Vec<Vec<char>>> = Vec::with_capacity(chars.len());
         for ch in &chars {
             let Some(codes) = self.char_codes.get(ch) else {
                 return Vec::new();
             };
-            if codes.is_empty() {
+            let Some(longest) = codes.iter().filter(|c| !c.is_empty()).map(|c| c.len()).max()
+            else {
+                return Vec::new();
+            };
+            let full: Vec<Vec<char>> = codes
+                .iter()
+                .filter(|c| c.len() == longest)
+                .cloned()
+                .collect();
+            if full.is_empty() {
                 return Vec::new();
             }
-            options.push(codes.clone());
+            options.push(full);
         }
         let mut combos: Vec<Vec<Vec<char>>> = vec![Vec::new()];
         for opts in options {
@@ -312,6 +323,21 @@ mod tests {
         assert_eq!(
             e.candidates("一二"),
             vec![String::from("abcd"), String::from("abxy")]
+        );
+    }
+
+    #[test]
+    fn phrase_uses_full_code_not_short_code() {
+        let mut idx = index();
+        // 一级简码 c + 全码 ab（对应「以」的 c / nywy）：词组取全码首码 a。
+        idx.insert('一', vec![vec!['c'], vec!['a', 'b']]);
+        let e = Encoder::new(conf(), idx);
+        assert_eq!(e.primary("一二三四"), Some(String::from("aceg")));
+        assert!(!e.candidates("一二三四").contains(&String::from("cceg")));
+        // 单字条目本身仍保留简码，不能把「c 以」判成错码。
+        assert_eq!(
+            e.candidates("一"),
+            vec![String::from("c"), String::from("ab")]
         );
     }
 }

@@ -38,6 +38,16 @@ const ALL_KEY: &str = "#all:enabled";
 /// 「全部注释词条」的虚拟 key：所有词库里被 `#` 注释掉的那些条目合成一张表。
 const ALL_COM_KEY: &str = "#all:commented";
 
+/// 程序图标：📝。PNG 编译进 exe，运行时解码成 RGBA 交给窗口（任务栏 / Alt-Tab）。
+/// `Window::icon` 不会继承主窗设置，所以每个窗口都各调一次。
+fn memo_icon() -> IconSource {
+    let img = windui::render::image::Image::from_png_bytes(include_bytes!("memo_icon.png"))
+        .expect("内置程序图标解码失败");
+    WindowIcon::from_image(&img)
+        .expect("内置程序图标像素无效")
+        .into()
+}
+
 // ---------------------------------------------------------------------------
 // 状态
 // ---------------------------------------------------------------------------
@@ -204,6 +214,410 @@ struct AllView {
     only_commented: bool,
 }
 
+/// 词组编码检查窗口尺寸。
+const CHECK_W: i32 = 780;
+const CHECK_H: i32 = 560;
+
+/// 检查一条词条的编码是否符合当前方案的 `[encoder]` 规则。
+///
+/// `Encoder::candidates` 已包含单字直取、多字 formula、多编码字候选展开与字数上限；
+/// 这里只把「规则没覆盖 / 单字码缺失 / 无候选」统一归为“无法自动推算”，不算编码错误。
+fn check_entry_code(enc: &encoder::Encoder, e: &model::Entry) -> CodeCheckRow {
+    let text = e.text.trim();
+    let candidates = enc.candidates(text);
+    let expect = candidates.first().cloned().unwrap_or_default();
+    let ok = if candidates.is_empty() {
+        true
+    } else {
+        candidates.iter().any(|c| c == &e.code)
+    };
+    CodeCheckRow {
+        dict_idx: 0,
+        ei: 0,
+        dict: String::new(),
+        display_line: e.line + 1,
+        code: e.code.clone(),
+        expect,
+        text: text.to_string(),
+        ok,
+    }
+}
+
+/// 按当前方案逐条核对编码：单字查词库原码，词组按 `[encoder]` 规则推算。
+///
+/// 范围固定为方案里启用的词库、且未注释的词条——注释词条本来就不参与输入，
+/// 和「全部已启用词条」视图保持一致，不受搜索 / 重复筛选影响。
+fn check_phrase_codes(st: &Rc<Store>) -> Result<(String, Vec<CodeCheckRow>), String> {
+    let schema = st
+        .schema
+        .borrow()
+        .clone()
+        .ok_or_else(|| String::from("还没有载入方案文件"))?;
+    let enc = encoder::Encoder::new(schema.encoder.clone(), build_char_codes(st));
+    let cache = st.cache.borrow();
+
+    let mut rows = Vec::new();
+    let mut checked = 0usize;
+    for (di, d) in schema.dicts.iter().enumerate().filter(|(_, d)| d.is_enabled()) {
+        let Some(content) = cache.get(&d.key) else {
+            continue;
+        };
+        for (ei, e) in content.entries.iter().enumerate().filter(|(_, e)| !e.commented) {
+            checked += 1;
+            let mut row = check_entry_code(&enc, e);
+            row.dict = d.dict_name();
+            // 右键「修正」要靠这两个下标回查原词条；写回时仍用原编码核对行号。
+            row.dict_idx = di as u32;
+            row.ei = ei as u32;
+            rows.push(row);
+        }
+    }
+    let title = if enc_has_rules(&schema.encoder) {
+        format!(
+            "按方案 [{}] 的 encoder 规则核对 {checked} 条已启用词条；单字按词库原码，词组按公式推算。规则未覆盖 / 缺单字码的词条标为「—」并跳过。",
+            schema.name.trim()
+        )
+    } else {
+        format!(
+            "方案 [{}] 没有配置 [encoder]，只能核对单字原码；词组按「跳过」处理。",
+            schema.name.trim()
+        )
+    };
+    Ok((title, rows))
+}
+
+/// 方案是否至少有一条可用的取码规则（决定结果窗顶部那句提示）。
+fn enc_has_rules(cfg: &encoder::Config) -> bool {
+    cfg.max_word_length > 0 || !cfg.rules.is_empty()
+}
+
+/// 标题栏上的统计串；首次打开与点「刷新」共用同一份算法。
+fn code_check_title(rows: &[CodeCheckRow]) -> String {
+    let bad = rows.iter().filter(|r| !r.ok).count();
+    let skipped = rows.iter().filter(|r| r.expect.is_empty()).count();
+    let checked = rows.len();
+    format!(
+        "{checked} 条  ·  {} 条编码错误  ·  {skipped} 条跳过",
+        fmt_count(bad)
+    )
+}
+
+/// 「检查词组编码」结果窗口：标题栏统计 + 刷新 / 筛选 + 明细表 + 底部说明。
+fn open_code_check(ctx: &mut EventCtx, st: &Rc<Store>, ui: &Ui) {
+    let (summary, rows) = match check_phrase_codes(st) {
+        Ok(v) => v,
+        Err(e) => {
+            ctx.toast_err(e);
+            return;
+        }
+    };
+    let title = code_check_title(&rows);
+    let report = code_check_report(&rows);
+    // 统计 / 说明 / 清单 / 明细都放进信号，刷新时一并更新，不必重开窗口。
+    let summary_sig = signal(summary);
+    let title_sig = signal(title);
+    let report_sig = signal(report);
+    let rows_sig = signal(rows);
+    let st_w = st.clone();
+    let ui_w = ui.clone();
+
+    ctx.open_window(
+        Window::new(String::from("词组编码检查"), CHECK_W, CHECK_H)
+            .icon(memo_icon())
+            .resizable(true)
+            .centered(true)
+            .frameless(true)
+            .content(move || {
+                code_check_body(
+                    &st_w,
+                    &ui_w,
+                    summary_sig,
+                    title_sig,
+                    report_sig,
+                    rows_sig,
+                )
+            }),
+    );
+}
+
+/// 结果窗里的可复制清单（只列错误，附上来源 / 行号 / 建议编码）。
+fn code_check_report(rows: &[CodeCheckRow]) -> String {
+    let mut out = String::from("词条\t当前编码\t建议编码\t词库\t行号\n");
+    for r in rows.iter().filter(|r| !r.ok) {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            r.text,
+            r.code,
+            if r.expect.is_empty() { "—" } else { &r.expect },
+            r.dict,
+            r.display_line
+        ));
+    }
+    out
+}
+
+/// 一条检查结果转成主窗口明细表的行数据。
+/// 列序：编码 / 词条 / 状态 / 建议编码 / 词条来源 / 行号。
+fn code_check_cells(r: &CodeCheckRow) -> Vec<String> {
+    vec![
+        r.code.clone(),
+        r.text.clone(),
+        String::from(if !r.ok {
+            "错误"
+        } else if r.expect.is_empty() {
+            "—"
+        } else {
+            "正确"
+        }),
+        if r.expect.is_empty() {
+            String::new()
+        } else {
+            r.expect.clone()
+        },
+        r.dict.clone(),
+        r.display_line.to_string(),
+    ]
+}
+
+/// 检查窗口的自定义标题栏：统计串走信号，刷新后直接变，不必重建窗口。
+fn check_title_bar(sub: Signal<String>) -> Element {
+    Element::row()
+        .width_match()
+        .height(36)
+        .padding_edges(Insets::new(16, 0, 0, 0))
+        .spacing(9)
+        .cross(Align::Center)
+        .bg_role(Role::Surface)
+        .border_role(Role::Divider, 1)
+        .border_edges(Edges::BOTTOM)
+        .window_drag()
+        .child(
+            Element::label("词组编码检查")
+                .font_size(12.5)
+                .font_weight(600)
+                .fg_role(Role::TextSubtle)
+                .max_lines(1),
+        )
+        .child(
+            Element::label_signal(sub)
+                .font_size(12.5)
+                .fg_role(Role::Text)
+                .max_lines(1)
+                .truncate(Truncate::End),
+        )
+        .child(Element::flex_spacer())
+        .child(
+            Element::row()
+                .height(36)
+                .cross(Align::Center)
+                .spacing(0)
+                .child(Element::window_button(WindowButtonKind::Minimize))
+                .child(Element::window_button(WindowButtonKind::Maximize))
+                .child(Element::window_button(WindowButtonKind::Close)),
+        )
+}
+
+fn code_check_body(
+    st: &Rc<Store>,
+    ui: &Ui,
+    summary: Signal<String>,
+    title: Signal<String>,
+    report: Signal<String>,
+    rows: Signal<Vec<CodeCheckRow>>,
+) -> Element {
+    // 打开即只看错误：检查窗口本来就是拿来修错的，正确条目要手动展开才看。
+    let only_bad = signal(true);
+    let table_rows = signal(Vec::<Vec<String>>::new());
+    let table_marks = signal(Vec::<detail_table::RowMark>::new());
+    let table_sel = signal(None);
+    let visible = signal(Vec::<CodeCheckRow>::new());
+
+    // 切筛选、点刷新都走这一条重建路径，行号与右键定位保持对齐。
+    let rebuild = {
+        let (rows_r, only_bad_r) = (rows, only_bad);
+        let (table_rows_r, table_marks_r, table_sel_r, visible_r) =
+            (table_rows, table_marks, table_sel, visible);
+        Rc::new(move || {
+            let picked: Vec<CodeCheckRow> = rows_r.with(|all| {
+                all.iter()
+                    .filter(|r| !only_bad_r.get() || !r.ok)
+                    .cloned()
+                    .collect()
+            });
+            table_rows_r.set(picked.iter().map(code_check_cells).collect());
+            table_marks_r.set(
+                picked
+                    .iter()
+                    .map(|r| detail_table::RowMark { dup_code: !r.ok })
+                    .collect(),
+            );
+            table_sel_r.set(None);
+            visible_r.set(picked);
+        })
+    };
+    rebuild();
+
+    let click_rows = table_rows;
+    let menu_rows = {
+        let visible_m = visible;
+        let st_menu = st.clone();
+        let ui_menu = ui.clone();
+        move |row: usize| -> Vec<MenuItem> {
+            let Some(r) = visible_m.with(|v| v.get(row).cloned()) else {
+                return Vec::new();
+            };
+            // 正确 / 跳过的条目没有建议编码，不给「修正」。
+            if r.ok || r.expect.is_empty() {
+                return Vec::new();
+            }
+            let Some(t) = info_of(&st_menu, r.dict_idx, r.ei) else {
+                return Vec::new();
+            };
+            // t.code 原样留给写回核对行号；只给编码框预填建议值。
+            let expect = r.expect.clone();
+            let st_click = st_menu.clone();
+            let ui_click = ui_menu.clone();
+            vec![MenuItem::run(
+                "修正",
+                move |ctx| {
+                    open_edit_dialog_with_code(
+                        ctx,
+                        st_click.clone(),
+                        ui_click.clone(),
+                        t.clone(),
+                        Some(expect.clone()),
+                    );
+                },
+                false,
+            )]
+        }
+    };
+
+    let toggle = {
+        let only_bad_t = only_bad;
+        let rebuild_t = rebuild.clone();
+        Element::row()
+            .padding_xy(9, 4)
+            .corner(5.0)
+            .clickable()
+            .cursor(CursorShape::Hand)
+            .tooltip("默认只看错误；点一下查看全部，再点恢复")
+            .bg_when(move || {
+                if only_bad_t.get() {
+                    windui::theme::current().palette.accent.scale_alpha(0.18)
+                } else {
+                    Color::TRANSPARENT
+                }
+            })
+            .child(
+                Element::label("只看错误")
+                    .font_size(11.0)
+                    .max_lines(1)
+                    .fg_role_signal(
+                        only_bad.map(|v| if *v { Role::AccentText } else { Role::TextMuted }),
+                    ),
+            )
+            .on_click(move |_| {
+                let v = !only_bad.get();
+                only_bad.set(v);
+                rebuild_t();
+            })
+    };
+    let copy_btn = {
+        let report_c = report;
+        Element::button("复制错误清单")
+            .neutral()
+            .outline()
+            .small()
+            .on_click(move |ctx| {
+                ctx.clipboard_set(&report_c.get());
+                ctx.toast("已复制错误清单");
+            })
+    };
+    let refresh_btn = {
+        let st_r = st.clone();
+        let rows_r = rows;
+        let summary_r = summary;
+        let title_r = title;
+        let report_r = report;
+        let rebuild_r = rebuild.clone();
+        Element::button("刷新")
+            .neutral()
+            .outline()
+            .small()
+            .tooltip("按当前方案重新检查并更新下方列表")
+            .on_click(move |ctx| match check_phrase_codes(&st_r) {
+                Ok((s, fresh)) => {
+                    let t = code_check_title(&fresh);
+                    let r = code_check_report(&fresh);
+                    rows_r.set(fresh);
+                    summary_r.set(s);
+                    title_r.set(t);
+                    report_r.set(r);
+                    rebuild_r();
+                    ctx.toast_ok("已重新检查词组编码");
+                }
+                Err(e) => ctx.toast_err(e),
+            })
+    };
+
+    Element::col()
+        .fill()
+        .bg_role(Role::Bg)
+        .child(check_title_bar(title))
+        .child(
+            Element::row()
+                .width_match()
+                .padding_xy(14, 10)
+                .cross(Align::Center)
+                .spacing(8)
+                .child(toggle)
+                .child(Element::flex_spacer())
+                .child(copy_btn)
+                .child(refresh_btn),
+        )
+        .child(
+            Element::stack()
+                .weight(1.0)
+                .width_match()
+                .child(detail_table::detail_table(
+                    table_rows,
+                    table_marks,
+                    table_sel,
+                    vec![
+                        ("编码", 0.70),
+                        ("词条", 1.35),
+                        ("状态", 0.55),
+                        ("建议编码", 0.85),
+                        ("词条来源", 1.15),
+                        ("行号", 0.45),
+                    ],
+                    move |ctx: &mut EventCtx, row: usize| {
+                        if let Some(t) =
+                            click_rows.with(|v| v.get(row).and_then(|r| r.get(1)).cloned())
+                        {
+                            ctx.clipboard_set(&t);
+                            ctx.toast(format!("已复制「{t}」"));
+                        }
+                    },
+                    menu_rows,
+                )),
+        )
+        .child(
+            Element::col()
+                .width_match()
+                .padding_xy(14, 10)
+                .spacing(4)
+                .child(
+                    Element::label_signal(summary)
+                        .font_size(11.0)
+                        .fg_role(Role::TextSubtle)
+                        .max_lines(3)
+                        .width_match(),
+                ),
+        )
+}
+
 /// 当前视图里「重复」的标记，按行下标对齐（下标就是右侧表格的行号）：
 /// `by_code[i]` = 第 i 行的编码在视图里出现 ≥2 次，`by_text[i]` 同理看词条文字。
 ///
@@ -211,6 +625,21 @@ struct AllView {
 struct DupFlags {
     by_code: Vec<bool>,
     by_text: Vec<bool>,
+}
+
+/// 一条词组编码检查结果。
+#[derive(Clone, PartialEq)]
+struct CodeCheckRow {
+    /// 方案里的词库下标 + 词条下标：右键「修正」据此回查原条目。
+    dict_idx: u32,
+    ei: u32,
+    dict: String,
+    /// 源文件行号（1 基），只用于展示 / 复制清单；写回定位仍走 `TargetInfo::line`。
+    display_line: usize,
+    code: String,
+    expect: String,
+    text: String,
+    ok: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1784,6 +2213,7 @@ fn main() {
     let mut app = App::new("WindInput词库管理", 1180, 760)
         // 无系统标题栏：方案文件那一行直接画进标题栏（自绘标题栏 + 自带窗口按钮）。
         .frameless()
+        .icon(memo_icon())
         .theme(app_theme(want_dark));
     let theme_h = app.theme_handle();
 
@@ -1887,6 +2317,7 @@ fn run_edit_only(st: &Rc<Store>, ui: Ui, want_dark: bool) {
     let init = add_init(st);
     let app = App::new("加词", ADD_W, add_height())
         .frameless()
+        .icon(memo_icon())
         // 与主窗里的加词子窗共用 key，确认写入后可由确认窗跨窗口关闭。
         .single_window(ADD_WINDOW_KEY)
         // 单开加词窗时居中显示：命令直通车一键唤起，别落到角落里。
@@ -2086,6 +2517,7 @@ const HELP_H: i32 = 540;
 fn open_help(ctx: &mut EventCtx) {
     ctx.open_window(
         Window::new("使用说明", HELP_W, HELP_H)
+            .icon(memo_icon())
             .resizable(true)
             .centered(true)
             .frameless(true)
@@ -2156,7 +2588,7 @@ fn help_body() -> Element {
             "左侧选中词库后，右侧列出词条：双击复制词条；右键可修改 / 复制到 / 移动到 / 直接删除 / 注释隐藏（注释词条编码前带 #）。",
         ))
         .child(line(
-            "顶部「重复编码 / 重复词条 / 显示注释词条」用于筛选查看；所有写回都会先把目标文件备份为同名 .bak。",
+            "顶部「重复编码 / 重复词条 / 显示注释词条」用于筛选查看；「检查词组编码」按当前方案的 [encoder] 规则核对编码，词组只用单字全码（简码不参与），默认只看错误，错误行右键「修正」会预填建议编码并打开修改窗口，「刷新」可重新检查。所有写回都会先把目标文件备份为同名 .bak。",
         ))
         .child(head("快捷加词"))
         .child(line(
@@ -2952,78 +3384,51 @@ fn fail(ctx: &mut EventCtx, ui: &Ui, e: String) {
 
 // —— 修改 ——
 
-/// 修改窗尺寸：宽固定，高按内容算，不写死 300（写死会在按钮下方留一大片空白）。
-const EDIT_W: i32 = 520;
+/// 修改窗照抄加词窗的行结构 / 控件宽度 / 高度，只是把双下拉改成只读展示、
+/// 底部改成「修改」，因此尺寸常量直接复用加词窗。
+const EDIT_W: i32 = ADD_W;
 const EDIT_PAD: i32 = 18;
 /// 底部内边距单独收小，按钮行下方不留大块空白（上/左/右仍是 EDIT_PAD）。
 const EDIT_BOTTOM_PAD: i32 = 6;
 const EDIT_SPACING: i32 = 10;
-const EDIT_TITLE_H: i32 = 36;
 const EDIT_FIELD_H: i32 = 30;
-const EDIT_BTN_H: i32 = 30;
+const EDIT_FIELD_GAP: i32 = 8;
+const EDIT_INPUT_W: i32 = 190;
+const EDIT_WEIGHT_W: i32 = 148;
+const EDIT_FILL_BTN_W: i32 = 64;
+const EDIT_FILL_BTN_MIN_W: i32 = EDIT_WEIGHT_W + EDIT_FIELD_GAP + EDIT_FILL_BTN_W;
 
-/// 按内容算修改窗高度：标题栏 + 内边距 + 信息行 + 分隔线 + 3 个字段
-/// + 提示行 + 按钮行 + 各项间距。信息 / 提示行按字宽估算是否换行。
-fn edit_height(t: &TargetInfo) -> i32 {
-    let avail = (EDIT_W - EDIT_PAD * 2) as f32;
-    let rows = |s: &str, size: f32| -> i32 {
-        let w: f32 = s
-            .chars()
-            .map(|c| if c.is_ascii() { size * 0.55 } else { size })
-            .sum();
-        ((w / avail).ceil() as i32).clamp(1, 2)
-    };
-    let info = format!(
-        "{}  ·  第 {} 行{}",
-        t.file_name,
-        t.line + 1,
-        if t.sort.is_empty() {
-            String::new()
-        } else {
-            format!("  ·  分类 {}", t.sort)
-        }
-    );
-    let info_h = (rows(&info, 11.0) as f32 * 11.0 * 1.45).ceil() as i32;
-    // 提示与按钮同一行（左提示 / 右按钮），这行高取字段行高。
-    // 外层 6 个子项（信息 / 分隔线 / 3 字段 / 提示+按钮行）之间 5 个间距。
-    EDIT_TITLE_H
-        + EDIT_PAD + EDIT_BOTTOM_PAD
-        + info_h
-        + 1 // divider
-        + EDIT_FIELD_H * 3
-        + EDIT_BTN_H
-        + 5 * EDIT_SPACING
-        + 4 // 行高随字体 / 主题浮动，留一点余量
+/// 修改窗与加词窗的字段、列表、底部按钮行数完全相同，高度直接用同一套算法。
+fn edit_height(_t: &TargetInfo) -> i32 {
+    add_height()
 }
 
 fn open_edit_dialog(ctx: &mut EventCtx, st: Rc<Store>, ui: Ui, t: TargetInfo) {
+    open_edit_dialog_with_code(ctx, st, ui, t, None);
+}
+
+/// 同一个修改窗口，但编码框可以预填一份建议值。
+///
+/// `t.code` 保持原样：写回时靠它核对源文件行，换成建议值会误判「文件被外部改动」。
+fn open_edit_dialog_with_code(
+    ctx: &mut EventCtx,
+    st: Rc<Store>,
+    ui: Ui,
+    t: TargetInfo,
+    initial_code: Option<String>,
+) {
     let title = format!("修改词条 — {}", t.dict_name);
     let h = edit_height(&t);
     ctx.open_window(
         Window::new(title, EDIT_W, h)
+            .icon(memo_icon())
             .modal(true)
             .resizable(false)
             .centered(true)
             // 和修改确认弹窗一样不要系统标题栏：关闭走下方「取消」按钮。
             .frameless(true)
-            .content(move || edit_body(st, ui, t)),
+            .content(move || edit_body(st, ui, t, initial_code.clone())),
     );
-}
-
-fn field_row(label: &str, el: Element) -> Element {
-    Element::row()
-        .width_match()
-        .cross(Align::Center)
-        .spacing(10)
-        .child(
-            Element::label(label)
-                .font_size(12.0)
-                .fg_role(Role::TextMuted)
-                .max_lines(1)
-                // 「目标词库」「库内分类」都是四个字，留 60 才不截成「目标词」。
-                .width(60),
-        )
-        .child(el.weight(1.0))
 }
 
 /// 加词窗口里的两字标签：不撑固定 60px，间距与「目标词库、分类」行一致。
@@ -3051,25 +3456,177 @@ fn dropdown_pair_row(dict: Element, sort: Element) -> Element {
         .child(sort)
 }
 
-fn edit_body(st: Rc<Store>, ui: Ui, t: TargetInfo) -> Element {
-    let code = signal(t.code.clone());
+/// 目标词库 / 分类的只读展示：位置、宽度和加词窗的下拉一致，但不可点。
+fn readonly_pair_row(dict: &str, sort: &str) -> Element {
+    let boxed = |s: &str| {
+        let tip = s.to_string();
+        Element::row()
+            .height(EDIT_FIELD_H)
+            .min_width(DROPDOWN_MIN_W)
+            .padding_xy(10, 0)
+            .corner(4.0)
+            .border_role(Role::Divider, 1)
+            .cross(Align::Center)
+            .tooltip(tip)
+            .child(
+                Element::label(s.to_string())
+                    .font_size(12.0)
+                    .fg_role(Role::Text)
+                    .max_lines(1)
+                    .truncate(Truncate::End)
+                    .width_match(),
+            )
+    };
+    Element::row()
+        .width_match()
+        .cross(Align::Center)
+        .spacing(EDIT_FIELD_GAP)
+        .child(
+            Element::label("目标词库、分类")
+                .font_size(12.0)
+                .fg_role(Role::TextMuted)
+                .max_lines(1),
+        )
+        .child(boxed(dict))
+        .child(boxed(sort))
+}
+
+fn edit_body(
+    st: Rc<Store>,
+    ui: Ui,
+    t: TargetInfo,
+    initial_code: Option<String>,
+) -> Element {
+    // 只有编码框用预填值；词条 / 权重仍取原条目。
+    let code = signal(initial_code.unwrap_or_else(|| t.code.clone()));
     let text = signal(t.text.clone());
     let weight = signal(t.weight.map(|w| w.to_string()).unwrap_or_default());
+    // 底部勾选框与加词窗共用同一份状态。
+    let restart_after = ui.restart_after;
     let t_ok = t.clone();
     let st_ok = st.clone();
     let ui_ok = ui.clone();
 
-    let mut w_input = Element::text_input(weight, "权重（整数，可留空）")
+    let no_weight = !t.has_weight;
+    let mut w_input = Element::text_input(weight, "整数，可留空")
         .numeric()
-        .height(30)
+        .height(EDIT_FIELD_H)
         .width_match();
-    if !t.has_weight {
+    if no_weight {
         w_input = w_input
             .disabled(true)
             .tooltip("这份词库的 columns 里没有 weight 列，权重不会写进文件");
     }
 
+    // 与加词窗同一套自动编码按钮：词改了就能重新算一遍。
+    let encoder = build_encoder(&st);
+    let auto_button_text = {
+        let enc = encoder.clone();
+        text.map(move |v| auto_fill_caption(enc.primary(v)))
+    };
+    let auto_ready = {
+        let enc = encoder.clone();
+        text.map(move |v| enc.primary(v).is_some())
+    };
+
+    // 与加词窗同一套「现有词条」列表：编码一变就重扫；词条框没有 on_change，
+    // 在它的 on_commit/on_submit 里把 code 原值重设一次，逼派生信号跟着重算。
+    let hits = {
+        let st_h = st.clone();
+        let text_h = text;
+        code.map(move |c| {
+            let c = c.trim();
+            let t = text_h.get();
+            let t = t.trim();
+            if c.is_empty() && t.is_empty() {
+                None
+            } else {
+                Some(find_conflicts(&st_h, c, t, 200))
+            }
+        })
+    };
+    let shown_hits = hits.map(|o| o.clone().unwrap_or_default());
+    let hit_count = hits.map(|o| match o {
+        None => String::from("输入编码或词条后显示"),
+        Some(v) if v.is_empty() => String::from("没有相同词条"),
+        Some(v) => {
+            let off = v.iter().filter(|h| !h.enabled).count();
+            if off == 0 {
+                format!("{} 条", v.len())
+            } else {
+                format!("{} 条（含 {off} 条在未启用词库）", v.len())
+            }
+        }
+    });
+    let hit_sel: Signal<Option<String>> = signal(None);
+
+    /// 小号单元格：权重决定列宽，超出即截尾。
+    fn cell(s: String, w: f32, size: f32, muted: bool) -> Element {
+        if muted {
+            Element::label(s)
+                .font_size(size)
+                .weight(w)
+                .max_lines(1)
+                .truncate(Truncate::End)
+                .fg_role(Role::TextMuted)
+        } else {
+            Element::label(s)
+                .font_size(size)
+                .weight(w)
+                .max_lines(1)
+                .truncate(Truncate::End)
+        }
+    }
+
+    fn cell_tip(s: String, w: f32, size: f32, muted: bool) -> Element {
+        let tip = s.clone();
+        cell(s, w, size, muted).tooltip(tip)
+    }
+
+    fn hit_cell(s: String, w: f32, size: f32, hit: bool) -> Element {
+        let tip = s.clone();
+        let e = cell(s, w, size, false);
+        if hit {
+            e.bg(Color::hex(0x2563EB))
+                .corner(3.0)
+                .padding_edges(Insets::new(4, 0, 4, 0))
+        } else {
+            e
+        }
+        .tooltip(tip)
+    }
+
+    fn source_cell(h: &CodeHit, size: f32) -> Element {
+        let tip = if h.enabled {
+            h.source.clone()
+        } else {
+            format!("{}（未启用词库）", h.source)
+        };
+        Element::row()
+            .weight(1.0)
+            .cross(Align::Center)
+            .spacing(5)
+            .child(
+                Element::col()
+                    .width(6)
+                    .height(6)
+                    .corner(3.0)
+                    .bg_role(if h.enabled {
+                        Role::Success
+                    } else {
+                        Role::TextDisabled
+                    }),
+            )
+            .child(cell(h.source.clone(), 1.0, size, !h.enabled).tooltip(tip))
+    }
+
+    let sort_name = if t.sort.trim().is_empty() {
+        String::from("（无分类）")
+    } else {
+        t.sort.clone()
+    };
     let title_sub = format!("{}  {}", t.dict_name, t.file_name);
+
     Element::col()
         .fill()
         .bg_role(Role::Bg)
@@ -3077,6 +3634,7 @@ fn edit_body(st: Rc<Store>, ui: Ui, t: TargetInfo) -> Element {
         .child(
             Element::col()
                 .width_match()
+                .weight(1.0)
                 .padding_edges(Insets::new(
                     EDIT_PAD,
                     EDIT_PAD,
@@ -3085,69 +3643,234 @@ fn edit_body(st: Rc<Store>, ui: Ui, t: TargetInfo) -> Element {
                 ))
                 .spacing(EDIT_SPACING)
                 .child(
-                    Element::label(format!(
-                        "{}  ·  第 {} 行{}",
-                        t.file_name,
-                        t.line + 1,
-                        if t.sort.is_empty() {
-                            String::new()
-                        } else {
-                            format!("  ·  分类 {}", t.sort)
-                        }
-                    ))
-                    .font_size(11.0)
-                    .fg_role(Role::TextMuted)
-                    .max_lines(1),
-                )
-                .child(Element::divider())
-                .child(field_row(
-                    "编码",
-                    Element::text_input(code, "编码")
-                        .height(30)
+                    Element::row()
                         .width_match()
-                        .autofocus(),
-                ))
-                .child(field_row("词条", Element::text_input(text, "词条").height(30).width_match()))
-                .child(field_row("权重", w_input))
+                        .cross(Align::Center)
+                        .spacing(EDIT_FIELD_GAP)
+                        .child(short_field_label("编码"))
+                        .child(
+                            Element::text_input(code, "例如 wqvb")
+                                .height(EDIT_FIELD_H)
+                                .width(EDIT_INPUT_W),
+                        )
+                        .child(
+                            Element::label("权重")
+                                .font_size(12.0)
+                                .fg_role(Role::TextMuted)
+                                .max_lines(1)
+                                .width(36),
+                        )
+                        .child(
+                            Element::stack()
+                                .width(EDIT_WEIGHT_W)
+                                .height(EDIT_FIELD_H)
+                                .child(w_input)
+                                .child({
+                                    Element::leaf()
+                                        .fill()
+                                        .corner(6.0)
+                                        .border(Color::hex(0xE04040), 2)
+                                        .visible_when(move || no_weight)
+                                }),
+                        )
+                        .child(
+                            Element::label("⚠")
+                                .font_size(17.0)
+                                .fg_role(Role::Warning)
+                                .visible_when(move || no_weight)
+                                .tooltip("目标词库没有 weight 列，权重不会写进文件"),
+                        ),
+                )
+                .child(
+                    Element::row()
+                        .width_match()
+                        .cross(Align::Center)
+                        .spacing(EDIT_FIELD_GAP)
+                        .child(short_field_label("词条"))
+                        .child(
+                            Element::text_input(text, "词条文字")
+                                .height(EDIT_FIELD_H)
+                                .width(EDIT_INPUT_W)
+                                .autofocus()
+                                .on_commit({
+                                    let c = code;
+                                    move |_| c.set(c.get())
+                                })
+                                .on_submit({
+                                    let c = code;
+                                    move |_| c.set(c.get())
+                                }),
+                        )
+                        .child(
+                            Element::row()
+                                .cross(Align::Center)
+                                .height(EDIT_FIELD_H)
+                                .min_width(EDIT_FILL_BTN_MIN_W)
+                                .padding_xy(10, 0)
+                                .corner(4.0)
+                                .border_role(Role::TextMuted, 1)
+                                .enabled_signal(auto_ready)
+                                .clickable()
+                                .child(
+                                    Element::label_signal(auto_button_text)
+                                        .font_size(14.0)
+                                        .fg_role(Role::TextMuted)
+                                        .width_match()
+                                        .text_align(Align::Start)
+                                        .max_lines(1)
+                                        .truncate(Truncate::End),
+                                )
+                                .on_click({
+                                    let enc = encoder;
+                                    move |ctx| {
+                                        if let Some(c) = enc.primary(&text.get()) {
+                                            code.set(c);
+                                            ctx.toast_ok("已填入自动编码");
+                                        }
+                                    }
+                                }),
+                        ),
+                )
+                .child(readonly_pair_row(&t.dict_name, &sort_name))
+                .child(Element::divider())
                 .child(
                     Element::row()
                         .width_match()
                         .cross(Align::Center)
                         .spacing(8)
                         .child(
-                            Element::label(if t.commented {
-                                "这条当前被 `#` 注释隐藏，改完仍保持注释状态。"
-                            } else {
-                                "写入前会把原文件备份为 .bak。"
-                            })
-                            .font_size(11.0)
-                            .fg_role(Role::TextSubtle)
-                            .max_lines(1),
+                            Element::label("编码或词条相同的现有词条")
+                                .font_size(11.5)
+                                .font_weight(600)
+                                .fg_role(Role::TextMuted)
+                                .max_lines(1),
                         )
                         .child(Element::flex_spacer())
-                        .child(Element::button("确认修改").on_click(move |ctx| {
-                            let raw_code = code.get();
-                            let raw_text = text.get();
-                            let raw_weight = weight.get();
-                            match commit_edit(
-                                &st_ok,
-                                &ui_ok,
-                                &t_ok,
-                                &raw_code,
-                                &raw_text,
-                                &raw_weight,
-                            ) {
-                                Ok(m) => done(
-                                    ctx,
-                                    &st_ok,
-                                    &ui_ok,
-                                    m,
-                                    &[t_ok.dict],
-                                    ui_ok.row_sel.get(),
-                                ),
-                                Err(e) => fail(ctx, &ui_ok, e),
-                            }
-                        }))
+                        .child(
+                            Element::label_signal(hit_count)
+                                .font_size(11.0)
+                                .fg_role(Role::TextSubtle)
+                                .max_lines(1),
+                        ),
+                )
+                .child({
+                    let (list_st, list_ui, list_code) = (st.clone(), ui.clone(), code);
+                    Element::switcher(text.map(|t: &String| t.clone()), move |_| {
+                        Element::col()
+                            .width_match()
+                            .height(ADD_LIST_H)
+                            .bg_role(Role::Surface)
+                            .border_role(Role::Divider, 1)
+                            .corner(6.0)
+                            .child(
+                                Element::row()
+                                    .width_match()
+                                    .spacing(6)
+                                    .padding_edges(Insets::new(10, 5, 10, 5))
+                                    .bg_role(Role::SurfaceAlt)
+                                    .child(cell(String::from("编码"), 0.7, 12.5, true))
+                                    .child(cell(String::from("词条"), 1.4, 12.5, true))
+                                    .child(cell(String::from("权重"), 0.4, 12.5, true))
+                                    .child(cell(String::from("词条来源"), 1.0, 12.5, true)),
+                            )
+                            .child(Element::divider())
+                            .child(
+                                Element::list_signal(shown_hits, |h: &CodeHit| h.key(), {
+                                    let st_m = list_st.clone();
+                                    let ui_m = list_ui.clone();
+                                    let code_m = list_code;
+                                    move |h: CodeHit| {
+                                        let (st_r, ui_r, h_r) =
+                                            (st_m.clone(), ui_m.clone(), h.clone());
+                                        let src = source_cell(&h, 13.5);
+                                        let key = h.key();
+                                        let why = h.why;
+                                        let hit_code =
+                                            matches!(why, HitWhy::Code | HitWhy::Both);
+                                        let hit_text =
+                                            matches!(why, HitWhy::Text | HitWhy::Both);
+                                        let (bg_sel, click_sel, click_key) =
+                                            (hit_sel, hit_sel, key.clone());
+                                        let bg_key = key.clone();
+                                        Element::row()
+                                            .width_match()
+                                            .cross(Align::Center)
+                                            .spacing(6)
+                                            .padding_edges(Insets::new(10, 5, 10, 5))
+                                            .bg_when(move || {
+                                                if bg_sel.get().as_deref() == Some(bg_key.as_str())
+                                                {
+                                                    windui::theme::current()
+                                                        .palette
+                                                        .accent
+                                                        .scale_alpha(0.16)
+                                                } else {
+                                                    Color::TRANSPARENT
+                                                }
+                                            })
+                                            .clickable()
+                                            .cursor(CursorShape::Hand)
+                                            .child(hit_cell(h.code, 0.7, 13.5, hit_code))
+                                            .child(hit_cell(h.text, 1.4, 13.5, hit_text))
+                                            .child(cell_tip(h.weight, 0.4, 13.5, true))
+                                            .child(src)
+                                            .on_click(move |_| {
+                                                click_sel.set(Some(click_key.clone()))
+                                            })
+                                            .on_context_menu(move || {
+                                                hit_menu(&st_r, &ui_r, &h_r, code_m)
+                                            })
+                                    }
+                                })
+                                .weight(1.0),
+                            )
+                    })
+                })
+                .child(
+                    Element::row()
+                        .width_match()
+                        .cross(Align::Center)
+                        .spacing(EDIT_FIELD_GAP)
+                        .child(svc_button(&st, &ui))
+                        .child(
+                            Element::checkbox("写入后重启服务", restart_after)
+                                .font_size(11.5)
+                                .height(EDIT_FIELD_H),
+                        )
+                        .child(Element::flex_spacer())
+                        .child(
+                            Element::button("修改").on_click({
+                                let restart_click = restart_after;
+                                move |ctx| {
+                                    let raw_code = code.get();
+                                    let raw_text = text.get();
+                                    let raw_weight = weight.get();
+                                    match commit_edit(
+                                        &st_ok,
+                                        &ui_ok,
+                                        &t_ok,
+                                        &raw_code,
+                                        &raw_text,
+                                        &raw_weight,
+                                    ) {
+                                        Ok(m) => {
+                                            done(
+                                                ctx,
+                                                &st_ok,
+                                                &ui_ok,
+                                                m,
+                                                &[t_ok.dict],
+                                                ui_ok.row_sel.get(),
+                                            );
+                                            if restart_click.get() {
+                                                restart_service_click(ctx, &st_ok, &ui_ok);
+                                            }
+                                        }
+                                        Err(e) => fail(ctx, &ui_ok, e),
+                                    }
+                                }
+                            }),
+                        )
                         .child(
                             Element::button("取消")
                                 .danger()
@@ -3503,6 +4226,7 @@ fn open_add_dialog(ctx: &mut EventCtx, st: Rc<Store>, ui: Ui) {
     };
     ctx.open_window(
         Window::new(String::from("加词"), ADD_W, add_height())
+            .icon(memo_icon())
             .single(ADD_WINDOW_KEY)
             .modal(true)
             .resizable(false)
@@ -4320,6 +5044,7 @@ fn open_place_dialog(ctx: &mut EventCtx, st: Rc<Store>, ui: Ui, t: TargetInfo, m
     let h = place_height(moving, &t.sort);
     ctx.open_window(
         Window::new(title, PLACE_W, h)
+            .icon(memo_icon())
             .modal(true)
             .resizable(false)
             .centered(true)
@@ -4677,6 +5402,7 @@ fn open_confirm(
     let h = confirm_height(&head, &lines);
     ctx.open_window(
         Window::new(title.clone(), CONFIRM_W, h)
+            .icon(memo_icon())
             .modal(true)
             .resizable(false)
             .centered(true)
@@ -4875,6 +5601,15 @@ fn detail_pane(ui: &Ui, st: &Rc<Store>, focus_search: Signal<u64>) -> Element {
                 .outline()
                 .tooltip("往指定词库 / 库内分类里新加一条词条（会先备份为 .bak）")
                 .on_click(move |ctx| open_add_dialog(ctx, st_a.clone(), ui_a.clone()))
+        })
+        .child({
+            let st_c = st.clone();
+            let ui_c = ui.clone();
+            Element::button("检查词组编码")
+                .neutral()
+                .outline()
+                .tooltip("按当前方案的 encoder 规则逐条核对词组编码是否与自动编码一致")
+                .on_click(move |ctx| open_code_check(ctx, &st_c, &ui_c))
         });
 
     let table = detail_table::detail_table(
@@ -5218,7 +5953,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_height_fits_content_and_grows_with_long_lines() {
+    fn edit_height_matches_add_height() {
         let t = TargetInfo {
             dict: 0,
             dict_name: String::from("wubi86"),
@@ -5231,15 +5966,9 @@ mod tests {
             has_weight: true,
             line: 15,
         };
-        let normal = edit_height(&t);
-        // 至少容得下标题栏 + 上下内边距 + 三个字段 + 按钮行。
-        assert!(normal >= EDIT_TITLE_H + EDIT_PAD + EDIT_BOTTOM_PAD + EDIT_FIELD_H * 3 + EDIT_BTN_H);
-        // 分类名很长时信息行可能换行，高度不应比短信息行还小。
-        let mut with_sort = t.clone();
-        with_sort.sort = String::from("一级简码与二级简码合并分类超长名字示例");
-        assert!(edit_height(&with_sort) >= normal);
-        // 别把窗口撑得没边。
-        assert!(normal < 360, "{normal}");
+        // 修改窗与加词窗字段 / 列表 / 按钮行数相同，高度必须共用一套算法。
+        assert_eq!(edit_height(&t), add_height());
+        assert_eq!(EDIT_W, ADD_W);
     }
 
     #[test]
@@ -5592,6 +6321,78 @@ mod tests {
         assert_eq!(code_cell("i", false), "i");
         assert_eq!(strip_tag("#i"), "i");
         assert_eq!(strip_tag("i"), "i");
+    }
+
+    #[test]
+    fn code_check_flags_wrong_phrase_and_skips_unmapped_entries() {
+        let (st, _dir) = fixture("codecheck");
+        // 单字「工」的原码 a：对 / 错两种情况都能查出来。
+        let mut right = model::Entry {
+            text: "工".into(),
+            code: "a".into(),
+            ..model::Entry::default()
+        };
+        let enc = encoder::Encoder::new(
+            encoder::Config::default(),
+            build_char_codes(&st),
+        );
+        assert!(check_entry_code(&enc, &right).ok);
+        right.code = "z".into();
+        let bad = check_entry_code(&enc, &right);
+        assert!(!bad.ok);
+        assert_eq!(bad.expect, "a");
+        assert_eq!(bad.display_line, right.line + 1);
+
+        // 方案没有 encoder 规则时，三字词没有可推算编码，按“跳过”处理。
+        let phrase = model::Entry {
+            text: "刘雨辰".into(),
+            code: "q".into(),
+            ..model::Entry::default()
+        };
+        let skipped = check_entry_code(&enc, &phrase);
+        assert!(skipped.ok);
+        assert!(skipped.expect.is_empty());
+    }
+
+    #[test]
+    fn code_check_report_lists_only_wrong_entries() {
+        let rows = vec![
+            CodeCheckRow {
+                dict_idx: 0,
+                ei: 0,
+                dict: "A".into(),
+                display_line: 3,
+                code: "x".into(),
+                expect: "a".into(),
+                text: "工".into(),
+                ok: false,
+            },
+            CodeCheckRow {
+                dict_idx: 0,
+                ei: 1,
+                dict: "A".into(),
+                display_line: 8,
+                code: "aa".into(),
+                expect: "aa".into(),
+                text: "式".into(),
+                ok: true,
+            },
+        ];
+        let report = code_check_report(&rows);
+        assert!(report.contains("工\tx\ta\tA\t3"));
+        assert!(!report.contains("式"));
+    }
+
+    #[test]
+    fn code_check_rows_point_back_to_source_entries() {
+        let (st, _dir) = fixture("checkidx");
+        let (_summary, rows) = check_phrase_codes(&st).unwrap();
+        let row = rows.iter().find(|r| r.text == "式").unwrap();
+        // 右键「修正」靠这两个下标回查原条目，字段必须和源文件一致。
+        let t = info_of(&st, row.dict_idx, row.ei).unwrap();
+        assert_eq!(t.text, row.text);
+        assert_eq!(t.code, row.code);
+        assert_eq!(t.line + 1, row.display_line);
     }
 
     #[test]
